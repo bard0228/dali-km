@@ -1,10 +1,13 @@
 package tw.dali.km
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -15,31 +18,23 @@ import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import org.json.JSONObject
-import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pendingSharedJson: String? = null
-    private var harvesterJob: Job? = null
-    private var currentProcessId: String? = null
-    private var harvesterCancelled = AtomicBoolean(false)
 
     companion object {
         private const val PWA_URL = "https://bard0228.github.io/dali-km/"
         private const val PREFS = "dali_km_native_prefs"
+        private const val REQ_POST_NOTIF = 2014
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -102,7 +97,7 @@ class MainActivity : AppCompatActivity() {
 
                     if (webView.canGoBack()) {
                         webView.goBack()
-                    } else if (harvesterJob?.isActive == true) {
+                    } else if (EdgeHarvesterService.isRunning) {
                         Toast.makeText(
                             this@MainActivity,
                             "分析將在背景繼續執行",
@@ -116,7 +111,28 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQ_POST_NOTIF
+            )
+        }
+
+        EdgeHarvesterService.setProgressListener { stage, message ->
+            emitProgress(stage, message)
+        }
+
         webView.loadUrl(PWA_URL)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        EdgeHarvesterService.setProgressListener { stage, message ->
+            emitProgress(stage, message)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -173,13 +189,13 @@ class MainActivity : AppCompatActivity() {
         fun isNativeApp(): Boolean = true
 
         @JavascriptInterface
-        fun getAppVersion(): String = "2.0.13"
+        fun getAppVersion(): String = "2.0.14"
 
         @JavascriptInterface
         fun readClipboardText(): String {
             return try {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                val clip = cm?.primaryClip
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = cm.primaryClip
                 if (clip != null && clip.itemCount > 0) {
                     clip.getItemAt(0).coerceToText(this@MainActivity)?.toString()?.trim() ?: ""
                 } else {
@@ -217,46 +233,37 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun cancelEdgeHarvester() {
-            harvesterCancelled.set(true)
-            val pid = currentProcessId
-            currentProcessId = null
-            harvesterJob?.cancel()
-            harvesterJob = null
-            EdgeHarvester.cancel(pid)
-            emitProgress("cancelled", "使用者已手動停止分析。")
+            val cancelIntent = Intent(this@MainActivity, EdgeHarvesterService::class.java).apply {
+                action = EdgeHarvesterService.ACTION_CANCEL
+            }
+            startService(cancelIntent)
         }
 
         @JavascriptInterface
         fun processUrlInEdgeHarvester(payloadJson: String) {
-            // Cancel any stale running job cleanly before starting a new one
-            harvesterCancelled.set(true)
-            EdgeHarvester.cancel(currentProcessId)
-            harvesterJob?.cancel()
-
             val settings = loadNativeSettings()
-            val cancelFlag = AtomicBoolean(false)
-            val processId = "dali_${System.currentTimeMillis()}"
-            harvesterCancelled = cancelFlag
-            currentProcessId = processId
+            val settingsJson = JSONObject()
+                .put("openrouterApiKey", settings.openrouterApiKey)
+                .put("geminiApiKey", settings.geminiApiKey)
+                .put("aiProvider", settings.aiProvider)
+                .put("geminiModel", settings.geminiModel)
+                .put("githubPat", settings.githubPat)
+                .put("githubOwner", settings.githubOwner)
+                .put("githubRepo", settings.githubRepo)
+                .put("githubBranch", settings.githubBranch)
+                .toString()
 
-            harvesterJob = scope.launch {
-                EdgeHarvester.processUrl(
-                    context = applicationContext,
-                    settings = settings,
-                    payloadJson = payloadJson,
-                    processId = processId,
-                    cancelled = cancelFlag
-                ) { stage, message ->
-                    emitProgress(stage, message)
-                }
+            val svcIntent = Intent(this@MainActivity, EdgeHarvesterService::class.java).apply {
+                action = EdgeHarvesterService.ACTION_START
+                putExtra(EdgeHarvesterService.EXTRA_PAYLOAD_JSON, payloadJson)
+                putExtra(EdgeHarvesterService.EXTRA_SETTINGS_JSON, settingsJson)
             }
+            ContextCompat.startForegroundService(this@MainActivity, svcIntent)
         }
     }
 
     override fun onDestroy() {
-        harvesterCancelled.set(true)
-        EdgeHarvester.cancel(currentProcessId)
-        scope.cancel()
+        EdgeHarvesterService.setProgressListener(null)
         super.onDestroy()
     }
 }
