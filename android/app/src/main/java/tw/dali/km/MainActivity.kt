@@ -189,7 +189,7 @@ class MainActivity : AppCompatActivity() {
         fun isNativeApp(): Boolean = true
 
         @JavascriptInterface
-        fun getAppVersion(): String = "2.0.14"
+        fun getAppVersion(): String = "2.0.15"
 
         @JavascriptInterface
         fun readClipboardText(): String {

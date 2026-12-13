@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
+import { testGeminiConnection } from '../lib/geminiWebApi';
 import { testVaultConnection } from '../lib/githubApi';
 import { isNativeApkEnv } from '../lib/nativeBridge';
 import {
   clearSettings,
+  DEFAULT_GEMINI_MODEL,
   DEFAULT_SETTINGS,
-  GEMINI_MODEL_OPTIONS,
   saveSettings,
+  validateGeminiModelId,
   type ByokSettings,
 } from '../lib/storage';
 
@@ -17,13 +19,26 @@ interface SettingsViewProps {
 export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onChange }) => {
   const [draft, setDraft] = useState<ByokSettings>(settings);
   const [testing, setTesting] = useState(false);
+  const [testingGemini, setTestingGemini] = useState(false);
+  const [geminiFeedback, setGeminiFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const isNative = isNativeApkEnv();
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    saveSettings(draft);
-    onChange(draft);
+    const modelCheck = validateGeminiModelId(draft.geminiModel);
+    if (!modelCheck.ok) {
+      setFeedback({ ok: false, text: modelCheck.error });
+      return;
+    }
+
+    const nextDraft: ByokSettings = {
+      ...draft,
+      geminiModel: modelCheck.modelId,
+    };
+    setDraft(nextDraft);
+    saveSettings(nextDraft);
+    onChange(nextDraft);
     setFeedback({
       ok: true,
       text: isNative
@@ -48,11 +63,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onChange }
     }
   };
 
+  const handleTestGemini = async () => {
+    setTestingGemini(true);
+    setGeminiFeedback(null);
+    try {
+      const res = await testGeminiConnection(draft.geminiApiKey, draft.geminiModel);
+      if (res.modelId && res.modelId !== draft.geminiModel) {
+        setDraft((prev) => ({ ...prev, geminiModel: res.modelId }));
+      }
+      setGeminiFeedback({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setGeminiFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Gemini 連線測試失敗',
+      });
+    } finally {
+      setTestingGemini(false);
+    }
+  };
+
   const handleClear = () => {
     clearSettings();
     const empty: ByokSettings = { ...DEFAULT_SETTINGS };
     setDraft(empty);
     onChange(empty);
+    setGeminiFeedback(null);
     setFeedback({ ok: true, text: '已清除本機憑證。' });
   };
 
@@ -157,19 +192,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onChange }
 
         <div>
           <label className="block text-[11px] tracking-[0.14em] text-[#9A9E9C] uppercase mb-1.5">
-            GEMINI 預設模型
+            GEMINI 模型 ID
           </label>
-          <select
+          <input
+            type="text"
             value={draft.geminiModel}
             onChange={(e) => setDraft({ ...draft, geminiModel: e.target.value })}
+            placeholder={`例如：${DEFAULT_GEMINI_MODEL}`}
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             className="dj-input text-xs"
+          />
+          <button
+            type="button"
+            onClick={handleTestGemini}
+            disabled={testingGemini}
+            className="dj-btn w-full mt-2 text-xs"
           >
-            {GEMINI_MODEL_OPTIONS.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label}
-              </option>
-            ))}
-          </select>
+            {testingGemini ? 'Gemini 連線測試中...' : '測試 Gemini 連線'}
+          </button>
+          {geminiFeedback && (
+            <div
+              data-testid="gemini-probe-feedback"
+              className={`dj-card p-3 mt-2 text-xs ${
+                geminiFeedback.ok
+                  ? 'border-l-2 border-l-[#6FA88B]'
+                  : 'border-l-2 border-l-[#D47A7A]'
+              }`}
+            >
+              {geminiFeedback.text}
+            </div>
+          )}
         </div>
 
         <div>

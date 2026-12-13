@@ -1,10 +1,29 @@
-export const GEMINI_MODEL_OPTIONS = [
-  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash（預設）' },
-  { id: 'gemini-3.6-flash', label: 'gemini-3.6-flash' },
-  { id: 'hydrogen', label: 'hydrogen' },
-  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite' },
-  { id: 'gemini-3.1-flash-lite', label: 'gemini-3.1-flash-lite' },
-] as const;
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+
+export function normalizeGeminiModelId(raw: string): string {
+  return String(raw ?? '')
+    .trim()
+    .replace(/^models\//i, '');
+}
+
+export function validateGeminiModelId(
+  raw: string
+): { ok: true; modelId: string } | { ok: false; error: string } {
+  const modelId = normalizeGeminiModelId(raw);
+  if (!modelId) {
+    return { ok: false, error: '請輸入 GEMINI 模型 ID（不可留空）。' };
+  }
+  if (/\s/.test(modelId)) {
+    return { ok: false, error: 'GEMINI 模型 ID 不可包含空白字元。' };
+  }
+  if (!/^[a-zA-Z0-9._-]+$/.test(modelId)) {
+    return {
+      ok: false,
+      error: 'GEMINI 模型 ID 僅允許英數字、點（.）、底線（_）與連字號（-）。',
+    };
+  }
+  return { ok: true, modelId };
+}
 
 export type AiProvider = 'gemini' | 'openrouter';
 
@@ -26,7 +45,7 @@ export const DEFAULT_SETTINGS: ByokSettings = {
   openrouterApiKey: '',
   geminiApiKey: '',
   aiProvider: 'gemini',
-  geminiModel: 'gemini-3.8-flash',
+  geminiModel: DEFAULT_GEMINI_MODEL,
   defaultDetailLevel: 'detailed',
   githubPat: '',
   githubOwner: '',
@@ -39,11 +58,12 @@ export function loadSettings(): ByokSettings {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
     const parsed = JSON.parse(raw) as Partial<ByokSettings>;
+    const normalizedModel = normalizeGeminiModelId(String(parsed.geminiModel ?? ''));
     return {
       openrouterApiKey: String(parsed.openrouterApiKey ?? '').trim(),
       geminiApiKey: String(parsed.geminiApiKey ?? '').trim(),
       aiProvider: parsed.aiProvider === 'openrouter' ? 'openrouter' : 'gemini',
-      geminiModel: String(parsed.geminiModel || 'gemini-3.8-flash').trim(),
+      geminiModel: normalizedModel || DEFAULT_GEMINI_MODEL,
       defaultDetailLevel: parsed.defaultDetailLevel === 'concise' ? 'concise' : 'detailed',
       githubPat: String(parsed.githubPat ?? '').trim(),
       githubOwner: String(parsed.githubOwner ?? '').trim(),
@@ -56,11 +76,12 @@ export function loadSettings(): ByokSettings {
 }
 
 export function saveSettings(settings: ByokSettings): void {
+  const normalizedModel = normalizeGeminiModelId(settings.geminiModel);
   const clean: ByokSettings = {
     ...settings,
     openrouterApiKey: settings.openrouterApiKey.trim(),
     geminiApiKey: settings.geminiApiKey.trim(),
-    geminiModel: (settings.geminiModel || 'gemini-3.8-flash').trim(),
+    geminiModel: normalizedModel || DEFAULT_GEMINI_MODEL,
     githubPat: settings.githubPat.trim(),
     githubOwner: settings.githubOwner.trim(),
     githubRepo: (settings.githubRepo || 'dali-km-vault').trim(),

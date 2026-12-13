@@ -1,6 +1,145 @@
 import type { StructuredFactCheckItem, StructuredKeyPoint } from './kbTypes';
+import { DEFAULT_GEMINI_MODEL, normalizeGeminiModelId, validateGeminiModelId } from './storage';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+
+export interface GeminiConnectionTestResult {
+  ok: boolean;
+  modelId: string;
+  latencyMs: number;
+  message: string;
+}
+
+export async function testGeminiConnection(
+  apiKey: string,
+  rawModelId: string
+): Promise<GeminiConnectionTestResult> {
+  const key = apiKey.trim();
+  if (!key) {
+    return {
+      ok: false,
+      modelId: normalizeGeminiModelId(rawModelId),
+      latencyMs: 0,
+      message: '請先填入 GEMINI API KEY 再進行連線測試。',
+    };
+  }
+
+  const validation = validateGeminiModelId(rawModelId);
+  if (!validation.ok) {
+    return {
+      ok: false,
+      modelId: normalizeGeminiModelId(rawModelId),
+      latencyMs: 0,
+      message: validation.error,
+    };
+  }
+
+  const modelId = validation.modelId;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15_000);
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+  try {
+    const res = await fetch(
+      `${GEMINI_API_BASE}/models/${encodeURIComponent(modelId)}:generateContent`,
+      {
+        method: 'POST',
+        headers: {
+          'x-goog-api-key': key,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: 'ping' }] }],
+          generationConfig: { maxOutputTokens: 4, temperature: 0 },
+        }),
+        signal: controller.signal,
+      }
+    );
+
+    const latencyMs = Math.max(
+      0,
+      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+    );
+
+    if (res.ok) {
+      return {
+        ok: true,
+        modelId,
+        latencyMs,
+        message: `Gemini 連線成功！模型：${modelId}（回應延遲 ${latencyMs} ms）`,
+      };
+    }
+
+    let apiErrMsg = '';
+    try {
+      const errJson = (await res.json()) as { error?: { message?: string } };
+      apiErrMsg = errJson?.error?.message?.trim() || '';
+    } catch {
+      // ignore non-json error body
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        modelId,
+        latencyMs,
+        message: `Gemini API Key 無效或權限不足 (HTTP ${res.status})，請檢查金鑰設定。`,
+      };
+    }
+    if (res.status === 404) {
+      return {
+        ok: false,
+        modelId,
+        latencyMs,
+        message: `找不到模型「${modelId}」(HTTP 404)，請確認模型 ID 名稱是否正確。`,
+      };
+    }
+    if (res.status === 429) {
+      return {
+        ok: false,
+        modelId,
+        latencyMs,
+        message: `Gemini API 已達配額或速率上限 (HTTP 429)，請稍後再試。`,
+      };
+    }
+    if (res.status === 400) {
+      return {
+        ok: false,
+        modelId,
+        latencyMs,
+        message: `請求參數錯誤 (HTTP 400)${apiErrMsg ? `：${apiErrMsg}` : '，請檢查模型 ID 與金鑰格式。'}`,
+      };
+    }
+
+    return {
+      ok: false,
+      modelId,
+      latencyMs,
+      message: `Gemini 連線失敗 (HTTP ${res.status})${apiErrMsg ? `：${apiErrMsg}` : ''}`,
+    };
+  } catch (err) {
+    const latencyMs = Math.max(
+      0,
+      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+    );
+    if (err instanceof Error && err.name === 'AbortError') {
+      return {
+        ok: false,
+        modelId,
+        latencyMs,
+        message: 'Gemini 連線逾時（超過 15 秒未回應），請檢查網路連線或稍後重試。',
+      };
+    }
+    return {
+      ok: false,
+      modelId,
+      latencyMs,
+      message: `Gemini 網路連線失敗：${err instanceof Error ? err.message : '未知錯誤'}`,
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
 
 export interface FactCheckResult {
   summary: string;
@@ -40,8 +179,8 @@ export async function factCheckNoteWithGemini(
     claimsText,
   ].join('\n');
 
-  const targetModel = (model || 'gemini-3.8-flash').trim();
-  const res = await fetch(`${GEMINI_API_BASE}/models/${targetModel}:generateContent`, {
+  const targetModel = normalizeGeminiModelId(model) || DEFAULT_GEMINI_MODEL;
+  const res = await fetch(`${GEMINI_API_BASE}/models/${encodeURIComponent(targetModel)}:generateContent`, {
     method: 'POST',
     headers: {
       'x-goog-api-key': key,

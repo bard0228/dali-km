@@ -11,6 +11,7 @@ import {
 } from '../lib/githubApi';
 import { isNativeApkEnv, type NativeProgressEvent } from '../lib/nativeBridge';
 import {
+  DEFAULT_GEMINI_MODEL,
   isGithubConfigured,
   nowTaipeiIso,
   nowTaipeiStamp,
@@ -186,7 +187,7 @@ export const QuickInbox: React.FC<QuickInboxProps> = ({
         user_summary: `來自追蹤頻道「${item.channel_name}」手機端補抓。`,
         detail_level: item.detail_level || s.defaultDetailLevel || 'detailed',
         ai_provider: s.aiProvider || 'gemini',
-        gemini_model: s.geminiModel || 'gemini-2.5-flash',
+        gemini_model: s.geminiModel || DEFAULT_GEMINI_MODEL,
       })
     );
   };
@@ -454,7 +455,7 @@ export const QuickInbox: React.FC<QuickInboxProps> = ({
         user_summary: userSummary.trim(),
         detail_level: detailLevel,
         ai_provider: settings.aiProvider || 'gemini',
-        gemini_model: settings.geminiModel || 'gemini-3.8-flash',
+        gemini_model: settings.geminiModel || DEFAULT_GEMINI_MODEL,
         created_at: nowTaipeiIso(),
       };
       const taskPath = `inbox/pending/${stamp}_${resolvedType}.json`;
@@ -497,7 +498,7 @@ export const QuickInbox: React.FC<QuickInboxProps> = ({
       .map((t) => t.trim())
       .filter(Boolean);
     const activeProvider = settings.aiProvider || 'gemini';
-    const activeGeminiModel = settings.geminiModel || 'gemini-3.8-flash';
+    const activeGeminiModel = settings.geminiModel || DEFAULT_GEMINI_MODEL;
     const effectiveType =
       sourceType === 'smart_url' ? detectUrlSourceType(sourceUrl.trim()) : sourceType;
 

@@ -19,7 +19,7 @@ import {
   type SearchIndexEntry,
   type SearchIndexPayload,
 } from '../lib/kbTypes';
-import { isGithubConfigured, type ByokSettings } from '../lib/storage';
+import { DEFAULT_GEMINI_MODEL, isGithubConfigured, type ByokSettings } from '../lib/storage';
 import {
   IconCheck,
   IconClose,
@@ -499,7 +499,7 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
             }));
       const fcResult = await factCheckNoteWithGemini(
         settings.geminiApiKey,
-        settings.geminiModel || 'gemini-3.8-flash',
+        settings.geminiModel || DEFAULT_GEMINI_MODEL,
         activeNote.title,
         kps
       );
