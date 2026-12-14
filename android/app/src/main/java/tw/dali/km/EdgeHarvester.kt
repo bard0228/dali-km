@@ -1435,7 +1435,7 @@ object EdgeHarvester {
         val result = JSONArray()
         if (cancelled.get()) return result
 
-        // 1. Try direct stream URL via yt-dlp -g + MediaMetadataRetriever (no full download)
+        // 1. Try direct progressive MP4 stream URL via yt-dlp -g + MediaMetadataRetriever (no full download)
         val streamUrl = try {
             val req = YoutubeDLRequest(sourceUrl).apply {
                 addOption("--no-playlist")
@@ -1443,8 +1443,8 @@ object EdgeHarvester {
                 addOption("--retries", "2")
                 addOption("--socket-timeout", "15")
                 addOption("--js-runtimes", "quickjs")
-                addOption("--extractor-args", "youtube:player_client=tv,ios,android")
-                addOption("-f", "best[height<=480][ext=mp4]/best[height<=480]/best")
+                addOption("--extractor-args", "youtube:player_client=android,ios,tv")
+                addOption("-f", "18/best[ext=mp4][height<=360]/best[ext=mp4][height<=480]/best[height<=480]/best")
                 addOption("-g")
             }
             val out = YoutubeDL.getInstance().execute(req, processId, null)
@@ -1496,9 +1496,24 @@ object EdgeHarvester {
 
         if (result.length() > 0 || cancelled.get()) return result
 
-        // 2. Fallback: download <=480p video locally if stream seek failed
+        // 2. Fallback: download low-res <=360p MP4 locally (up to 120M for 30+ min videos) if stream seek failed
         val videoFile = try {
-            downloadVideoWithYtDlp(sourceUrl, workDir, processId)
+            val kfDir = File(workDir, "kf_dl").apply { mkdirs() }
+            val req = YoutubeDLRequest(sourceUrl).apply {
+                addOption("--no-playlist")
+                addOption("--no-cache-dir")
+                addOption("--retries", "2")
+                addOption("--socket-timeout", "20")
+                addOption("--js-runtimes", "quickjs")
+                addOption("--extractor-args", "youtube:player_client=android,ios,tv")
+                addOption("-f", "18/worst[ext=mp4][height>=240]/best[ext=mp4][height<=360]/best[height<=480]")
+                addOption("--max-filesize", "120M")
+                addOption("-o", File(kfDir, "kf_video.%(ext)s").absolutePath)
+            }
+            YoutubeDL.getInstance().execute(req, processId, null)
+            kfDir.listFiles()?.firstOrNull {
+                it.isFile && it.length() > 1024 && it.extension.lowercase() in setOf("mp4", "mkv", "webm")
+            }
         } catch (_: Exception) {
             null
         }

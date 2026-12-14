@@ -41,6 +41,34 @@ export function isNativeApkEnv(): boolean {
   }
 }
 
+export const REQUIRED_NATIVE_APK_VERSION = '2.0.17';
+
+export function getInstalledApkVersion(): string | null {
+  try {
+    if (!isNativeApkEnv()) return null;
+    return window.DaliNativeBridge?.getAppVersion?.()?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function isApkVersionOutdated(
+  installed: string | null,
+  required = REQUIRED_NATIVE_APK_VERSION
+): boolean {
+  if (!installed) return false;
+  const a = installed.split('.').map((n) => parseInt(n, 10) || 0);
+  const b = required.split('.').map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const va = a[i] || 0;
+    const vb = b[i] || 0;
+    if (va < vb) return true;
+    if (va > vb) return false;
+  }
+  return false;
+}
+
 export function openExternalUrl(url: string): void {
   const target = (url || '').trim();
   if (!target) return;

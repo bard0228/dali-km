@@ -5,6 +5,11 @@ import { MaskedText } from './components/MaskedText';
 import { QuickInbox } from './components/QuickInbox';
 import { SettingsView } from './components/SettingsView';
 import { attachAndroidEdgeStretch } from './lib/androidOverscroll';
+import {
+  getInstalledApkVersion,
+  isApkVersionOutdated,
+  REQUIRED_NATIVE_APK_VERSION,
+} from './lib/nativeBridge';
 import { loadSettings, type ByokSettings } from './lib/storage';
 
 type TabKey = 'inbox' | 'browse' | 'ask' | 'settings';
@@ -318,7 +323,13 @@ export const App: React.FC = () => {
       <header className="safe-top px-5 pt-4 pb-4 border-b border-[rgba(255,255,255,0.14)]">
         <div className="flex items-center justify-between text-[11px] tracking-[0.18em] text-[#6E7371] dj-tnum mb-2">
           <span>[ 0{activeIndex} ]</span>
-          <span>0{activeIndex} | 04</span>
+          <span>
+            {(() => {
+              const ver = getInstalledApkVersion();
+              return ver ? `APK v${ver} · ` : '';
+            })()}
+            0{activeIndex} | 04
+          </span>
         </div>
         <h1 className="dj-font-display text-[28px] leading-[1.15] font-normal tracking-[0.04em] text-[#F4F4F0]">
           <MaskedText key={titleAnimKey} text="大里智慧王" />
@@ -326,6 +337,22 @@ export const App: React.FC = () => {
         <p className="text-[11px] tracking-[0.14em] text-[#9A9E9C] uppercase mt-1">
           MULTIMODAL PERSONAL KNOWLEDGE
         </p>
+        {(() => {
+          const installedVer = getInstalledApkVersion();
+          if (!isApkVersionOutdated(installedVer)) return null;
+          return (
+            <div
+              data-testid="outdated-apk-banner"
+              className="mt-3 p-2.5 bg-[#D4A67A]/12 border-l-2 border-l-[#D4A67A] text-[11px] text-[#E8D5C4] leading-relaxed"
+            >
+              目前安裝的 APK 為舊版 v{installedVer}，請至 Google Drive 下載並覆蓋安裝{' '}
+              <span className="text-[#F4F4F0] font-medium">
+                dali-km-v{REQUIRED_NATIVE_APK_VERSION}.apk
+              </span>
+              ，以啟用 YouTube 重點畫面擷取與系統瀏覽器外開。
+            </div>
+          );
+        })()}
       </header>
 
       {/* Main Content — keep QuickInbox & KnowledgeBrowser mounted so background analysis & state never reset across tab switches */}

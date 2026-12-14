@@ -52,10 +52,12 @@ class MainActivity : AppCompatActivity() {
         if (url.isNullOrBlank()) return
         try {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startActivity(intent)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Toast.makeText(this, "無法開啟外部連結：${e.message ?: "找不到瀏覽器"}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -257,7 +259,7 @@ class MainActivity : AppCompatActivity() {
         fun isNativeApp(): Boolean = true
 
         @JavascriptInterface
-        fun getAppVersion(): String = "2.0.16"
+        fun getAppVersion(): String = "2.0.17"
 
         @JavascriptInterface
         fun openExternalUrl(url: String) {
