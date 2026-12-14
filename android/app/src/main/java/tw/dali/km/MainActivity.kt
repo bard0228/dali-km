@@ -7,11 +7,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Message
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -35,6 +38,25 @@ class MainActivity : AppCompatActivity() {
         private const val PWA_URL = "https://bard0228.github.io/dali-km/"
         private const val PREFS = "dali_km_native_prefs"
         private const val REQ_POST_NOTIF = 2014
+    }
+
+    private fun isInternalAppUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val host = parsed.host?.lowercase() ?: return false
+        val path = parsed.path ?: ""
+        return host == "bard0228.github.io" && path.startsWith("/dali-km")
+    }
+
+    private fun openExternalInSystemBrowser(url: String?) {
+        if (url.isNullOrBlank()) return
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -73,8 +95,54 @@ class MainActivity : AppCompatActivity() {
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
             settings.allowFileAccess = true
-            webChromeClient = WebChromeClient()
-            webViewClient = WebViewClient()
+            settings.setSupportMultipleWindows(true)
+            webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    val href = view?.hitTestResult?.extra
+                    if (!href.isNullOrBlank() && !isInternalAppUrl(href)) {
+                        openExternalInSystemBrowser(href)
+                        return false
+                    }
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    val tempWebView = WebView(this@MainActivity).apply {
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                v: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val targetUrl = request?.url?.toString()
+                                if (!isInternalAppUrl(targetUrl)) {
+                                    openExternalInSystemBrowser(targetUrl)
+                                }
+                                destroy()
+                                return true
+                            }
+                        }
+                    }
+                    transport.webView = tempWebView
+                    resultMsg.sendToTarget()
+                    return true
+                }
+            }
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val targetUrl = request?.url?.toString() ?: return false
+                    if (isInternalAppUrl(targetUrl)) return false
+                    if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
+                        openExternalInSystemBrowser(targetUrl)
+                        return true
+                    }
+                    return false
+                }
+            }
             addJavascriptInterface(DaliBridge(), "DaliNativeBridge")
         }
 
@@ -189,7 +257,14 @@ class MainActivity : AppCompatActivity() {
         fun isNativeApp(): Boolean = true
 
         @JavascriptInterface
-        fun getAppVersion(): String = "2.0.15"
+        fun getAppVersion(): String = "2.0.16"
+
+        @JavascriptInterface
+        fun openExternalUrl(url: String) {
+            runOnUiThread {
+                openExternalInSystemBrowser(url)
+            }
+        }
 
         @JavascriptInterface
         fun readClipboardText(): String {

@@ -155,7 +155,16 @@ object EdgeHarvester {
             val lowUrl = sourceUrl.lowercase(Locale.US)
             val isXUrl = lowUrl.contains("x.com/") || lowUrl.contains("twitter.com/")
             val isThreadsUrl = lowUrl.contains("threads.com/") || lowUrl.contains("threads.net/")
-            val isIgUrl = lowUrl.contains("instagram.com/") || lowUrl.contains("facebook.com/") || lowUrl.contains("fb.watch/")
+            val isFbUrl = lowUrl.contains("facebook.com/") || lowUrl.contains("fb.watch/")
+            val isPureIgUrl = lowUrl.contains("instagram.com/")
+            val isIgUrl = isPureIgUrl || isFbUrl
+            val effectiveSourceType = when {
+                isXUrl -> "x"
+                isThreadsUrl -> "threads"
+                isFbUrl -> "facebook"
+                isPureIgUrl -> "ig_video"
+                else -> sourceType
+            }
 
             var structured = JSONObject()
             var keyFrames = JSONArray()
@@ -164,6 +173,7 @@ object EdgeHarvester {
             var oembedTitle = ""
             var coverImage = ""
             var handled = false
+            var hasVideoContent = false
 
             if (isXUrl) {
                 onProgress("fetching", "正在手機端直連擷取 X (Twitter) 推文與影片...")
@@ -179,6 +189,7 @@ object EdgeHarvester {
                     onProgress("downloading", "偵測到 X 推文附帶影片，正在下載至手機...")
                     val xVideoFile = downloadDirectMp4(xVideoUrl, File(workDir, "x_video.mp4"), cancelled)
                     if (xVideoFile != null) {
+                        hasVideoContent = true
                         usedProvider = "gemini"
                         usedModel = geminiModel
                         onProgress("gemini", "上傳 X 影片至 Gemini ($geminiModel) 進行多模態分析...")
@@ -222,7 +233,8 @@ object EdgeHarvester {
                             apiKey = openrouterKey,
                             userSummary = userSummary,
                             detailLevel = detailLevel,
-                            processId = processId
+                            processId = processId,
+                            isVideoSource = false
                         )
                     } else {
                         analyzeTextWithGemini(
@@ -232,7 +244,8 @@ object EdgeHarvester {
                             model = geminiModel,
                             userSummary = userSummary,
                             detailLevel = detailLevel,
-                            processId = processId
+                            processId = processId,
+                            isVideoSource = false
                         )
                     }
                     handled = true
@@ -257,7 +270,8 @@ object EdgeHarvester {
                         apiKey = openrouterKey,
                         userSummary = userSummary,
                         detailLevel = detailLevel,
-                        processId = processId
+                        processId = processId,
+                        isVideoSource = false
                     )
                 } else {
                     analyzeTextWithGemini(
@@ -267,7 +281,8 @@ object EdgeHarvester {
                         model = geminiModel,
                         userSummary = userSummary,
                         detailLevel = detailLevel,
-                        processId = processId
+                        processId = processId,
+                        isVideoSource = false
                     )
                 }
                 handled = true
@@ -337,11 +352,29 @@ object EdgeHarvester {
                         )
                     }
                     structured.put("transcript", buildTranscriptFromSubtitles(subtitleText))
+                    hasVideoContent = true
+                    if (videoId != null) {
+                        checkCancelled(cancelled)
+                        onProgress("keyframes", "依 AI 時間戳擷取 YouTube 重點畫面（最多 20 張）...")
+                        ensureInitialized(context)
+                        val keyPoints = structured.optJSONArray("key_points") ?: JSONArray()
+                        keyFrames = extractYoutubeKeyFramesForSubtitlePath(
+                            sourceUrl = sourceUrl,
+                            videoId = videoId,
+                            keyPoints = keyPoints,
+                            workDir = workDir,
+                            noteId = noteId,
+                            monthDir = monthDir,
+                            processId = processId,
+                            cancelled = cancelled
+                        )
+                    }
                 } else {
                     // 2. Fallback: download video + Gemini multimodal analysis
                     if (geminiKey.isBlank()) {
                         throw IllegalStateException("此影片無公開字幕，需使用 Gemini API 下載影片進行多模態分析，請先在「04 設定」填入 Gemini API Key。")
                     }
+                    hasVideoContent = true
                     usedProvider = "gemini"
                     usedModel = geminiModel
                     onProgress("downloading", "此影片無公開字幕，改用手機端下載影片（<=480p）...")
@@ -365,7 +398,8 @@ object EdgeHarvester {
                     }
                     if (mediaFile == null) {
                         if (isIgUrl && igOgDesc.isNotBlank()) {
-                            onProgress("gemini", "無法下載 IG 影片，改以貼文說明進行結構化分析...")
+                            hasVideoContent = false
+                            onProgress("gemini", "無法下載 IG/FB 影片，改以貼文說明進行結構化分析...")
                             val igText = listOf(scrapedTitle, igOgDesc).filter { it.isNotBlank() }.joinToString("\n\n")
                             structured = analyzeTextWithGemini(
                                 transcriptText = igText,
@@ -374,7 +408,8 @@ object EdgeHarvester {
                                 model = geminiModel,
                                 userSummary = userSummary,
                                 detailLevel = detailLevel,
-                                processId = processId
+                                processId = processId,
+                                isVideoSource = false
                             )
                         } else {
                             throw IllegalStateException("無法下載影片或音訊，請確認連結是否有效或是否需要登入。")
@@ -410,6 +445,10 @@ object EdgeHarvester {
                         }
                     }
                 }
+            }
+
+            if (!hasVideoContent && keyFrames.length() == 0 && effectiveSourceType in setOf("x", "threads", "facebook", "article")) {
+                stripNonVideoTimestamps(structured)
             }
 
             checkCancelled(cancelled)
@@ -453,7 +492,7 @@ object EdgeHarvester {
             val noteMd = buildStructuredMarkdown(
                 noteId = noteId,
                 title = finalTitle,
-                sourceType = sourceType,
+                sourceType = effectiveSourceType,
                 category = finalCat,
                 tags = mergedTags,
                 sourceUrl = sourceUrl,
@@ -479,7 +518,7 @@ object EdgeHarvester {
                 settings = settings,
                 noteId = noteId,
                 title = finalTitle,
-                sourceType = sourceType,
+                sourceType = effectiveSourceType,
                 category = finalCat,
                 tags = mergedTags,
                 sourceUrl = sourceUrl,
@@ -1035,13 +1074,24 @@ object EdgeHarvester {
         transcriptText: String,
         titleHint: String,
         userSummary: String,
-        detailLevel: String
+        detailLevel: String,
+        isVideoSource: Boolean = true
     ): String {
         val countHint = if (detailLevel == "detailed") "10 到 20 條" else "5 到 8 條"
+        val tsLine = if (isVideoSource) {
+            """{"section": "段落名稱", "point": "精煉重點", "detail": "1~3句補充說明", "timestamp": "MM:SS"}"""
+        } else {
+            """{"section": "段落名稱", "point": "精煉重點", "detail": "1~3句補充說明", "timestamp": ""}"""
+        }
+        val tsRequirement = if (isVideoSource) {
+            "要求：key_points 請列出 $countHint 並附正確 timestamp（MM:SS）。"
+        } else {
+            "要求：key_points 請列出 $countHint；此為非影片文字來源，timestamp 請一律留空字串 \"\"，嚴禁捏造 00:05 等時間軸。"
+        }
         return """
-            你是專業的繁體中文（台灣用語）知識庫影音分析助理。
-            請根據以下影片字幕逐字稿，產出完整結構化筆記。
-            影片標題提示：${titleHint.ifBlank { "未提供" }}
+            你是專業的繁體中文（台灣用語）知識庫內容分析助理。
+            請根據以下內容，產出完整結構化筆記。
+            標題提示：${titleHint.ifBlank { "未提供" }}
             使用者備忘：${userSummary.ifBlank { "無" }}
             嚴格輸出單一 JSON 物件（不要有 markdown 圍欄），欄位如下：
             {
@@ -1051,13 +1101,15 @@ object EdgeHarvester {
               "tags": ["標籤1", "標籤2", "標籤3"],
               "limited_note": "",
               "key_points": [
-                {"section": "段落名稱", "point": "精煉重點", "detail": "1~3句補充說明", "timestamp": "MM:SS"}
+                $tsLine
               ],
-              "key_info": [{"label": "關鍵數據/工具/人名", "value": "內容"}]
+              "key_info": [{"label": "關鍵數據/工具/人名", "value": "內容"}],
+              "reference_links": [{"title": "重要參考連結名稱", "url": "https://..."}]
             }
-            要求：key_points 請列出 $countHint 並附正確 timestamp（MM:SS）。
+            $tsRequirement
+            若內容中提到重要外部參考網址（工具官網、報告、研究、Repo、延伸資源），請列入 reference_links（無則回傳空陣列）。
             
-            === 影片字幕 ===
+            === 原始內容 ===
             $transcriptText
         """.trimIndent()
     }
@@ -1085,10 +1137,11 @@ object EdgeHarvester {
         model: String,
         userSummary: String,
         detailLevel: String,
-        processId: String
+        processId: String,
+        isVideoSource: Boolean = true
     ): JSONObject {
         val key = apiKey.trim()
-        val prompt = buildTextAnalysisPrompt(transcriptText, titleHint, userSummary, detailLevel)
+        val prompt = buildTextAnalysisPrompt(transcriptText, titleHint, userSummary, detailLevel, isVideoSource)
         val body = JSONObject().put(
             "contents",
             JSONArray().put(
@@ -1140,9 +1193,10 @@ object EdgeHarvester {
         apiKey: String,
         userSummary: String,
         detailLevel: String,
-        processId: String
+        processId: String,
+        isVideoSource: Boolean = true
     ): JSONObject {
-        val prompt = buildTextAnalysisPrompt(transcriptText, titleHint, userSummary, detailLevel)
+        val prompt = buildTextAnalysisPrompt(transcriptText, titleHint, userSummary, detailLevel, isVideoSource)
         val body = JSONObject()
             .put("model", OPENROUTER_MODEL)
             .put("temperature", 0.2)
@@ -1356,6 +1410,132 @@ object EdgeHarvester {
         }
     }
 
+    private fun stripNonVideoTimestamps(structured: JSONObject) {
+        val tsRegex = Regex("""^\d{1,2}:\d{2}(?::\d{2})?$""")
+        val kps = structured.optJSONArray("key_points") ?: return
+        for (i in 0 until kps.length()) {
+            val kp = kps.optJSONObject(i) ?: continue
+            val ts = kp.optString("timestamp", "").trim()
+            if (ts.isNotEmpty() && tsRegex.matches(ts)) {
+                kp.put("timestamp", "")
+            }
+        }
+    }
+
+    private fun extractYoutubeKeyFramesForSubtitlePath(
+        sourceUrl: String,
+        videoId: String,
+        keyPoints: JSONArray,
+        workDir: File,
+        noteId: String,
+        monthDir: String,
+        processId: String,
+        cancelled: AtomicBoolean
+    ): JSONArray {
+        val result = JSONArray()
+        if (cancelled.get()) return result
+
+        // 1. Try direct stream URL via yt-dlp -g + MediaMetadataRetriever (no full download)
+        val streamUrl = try {
+            val req = YoutubeDLRequest(sourceUrl).apply {
+                addOption("--no-playlist")
+                addOption("--no-cache-dir")
+                addOption("--retries", "2")
+                addOption("--socket-timeout", "15")
+                addOption("--js-runtimes", "quickjs")
+                addOption("--extractor-args", "youtube:player_client=tv,ios,android")
+                addOption("-f", "best[height<=480][ext=mp4]/best[height<=480]/best")
+                addOption("-g")
+            }
+            val out = YoutubeDL.getInstance().execute(req, processId, null)
+            out.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") } ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+
+        if (streamUrl.isNotBlank() && !cancelled.get()) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(
+                    streamUrl,
+                    hashMapOf("User-Agent" to "Mozilla/5.0 (Linux; Android 15; Pixel 10 Pro) AppleWebKit/537.36")
+                )
+                val seenSecs = mutableListOf<Int>()
+                for (i in 0 until keyPoints.length()) {
+                    if (cancelled.get() || result.length() >= 20) break
+                    val kp = keyPoints.optJSONObject(i) ?: continue
+                    val ts = kp.optString("timestamp", "").trim()
+                    val sec = parseTimestampSeconds(ts) ?: continue
+                    if (seenSecs.any { kotlin.math.abs(it - sec) < 3 }) continue
+
+                    val bmp = retriever.getFrameAtTime(sec * 1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: continue
+                    val outFile = File(workDir, "${noteId}_kf_${result.length() + 1}.jpg")
+                    ByteArrayOutputStream().use { bos ->
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 85, bos)
+                        outFile.writeBytes(bos.toByteArray())
+                    }
+                    bmp.recycle()
+                    seenSecs.add(sec)
+                    result.put(
+                        JSONObject()
+                            .put("timestamp", ts)
+                            .put("caption", kp.optString("point", ""))
+                            .put("image_path", "../assets/$monthDir/${outFile.name}")
+                            .put("_local_path", outFile.absolutePath)
+                    )
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    retriever.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        if (result.length() > 0 || cancelled.get()) return result
+
+        // 2. Fallback: download <=480p video locally if stream seek failed
+        val videoFile = try {
+            downloadVideoWithYtDlp(sourceUrl, workDir, processId)
+        } catch (_: Exception) {
+            null
+        }
+        if (videoFile != null && !cancelled.get()) {
+            val localFrames = extractKeyFrames(videoFile, keyPoints, workDir, noteId, monthDir)
+            if (localFrames.length() > 0) return localFrames
+        }
+
+        // 3. Final fallback: download YouTube thumbnail so keyframes are never empty
+        val thumbCandidates = listOf(
+            "https://i.ytimg.com/vi/$videoId/maxresdefault.jpg",
+            "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+        )
+        for (thumbUrl in thumbCandidates) {
+            try {
+                val req = Request.Builder().url(thumbUrl).tag(processId).get().build()
+                http.newCall(req).execute().use { resp ->
+                    val bytes = resp.body?.bytes()
+                    if (resp.isSuccessful && bytes != null && bytes.size > 1024) {
+                        val outFile = File(workDir, "${noteId}_kf_1.jpg")
+                        outFile.writeBytes(bytes)
+                        result.put(
+                            JSONObject()
+                                .put("timestamp", "封面")
+                                .put("caption", "YouTube 影片封面")
+                                .put("image_path", "../assets/$monthDir/${outFile.name}")
+                                .put("_local_path", outFile.absolutePath)
+                        )
+                        return result
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return result
+    }
+
     private fun extractKeyFrames(
         videoFile: File,
         keyPoints: JSONArray,
@@ -1369,11 +1549,11 @@ object EdgeHarvester {
             retriever.setDataSource(videoFile.absolutePath)
             val seenSecs = mutableListOf<Int>()
             for (i in 0 until keyPoints.length()) {
-                if (result.length() >= 6) break
+                if (result.length() >= 20) break
                 val kp = keyPoints.getJSONObject(i)
                 val ts = kp.optString("timestamp", "").trim()
                 val sec = parseTimestampSeconds(ts) ?: continue
-                if (seenSecs.any { kotlin.math.abs(it - sec) < 4 }) continue
+                if (seenSecs.any { kotlin.math.abs(it - sec) < 3 }) continue
 
                 val bmp = retriever.getFrameAtTime(sec * 1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                     ?: continue
@@ -1706,12 +1886,26 @@ object EdgeHarvester {
             if (dt.isNotBlank()) sb.append("  - $dt\n")
         }
 
+        val refLinks = structured.optJSONArray("reference_links") ?: JSONArray()
+        if (refLinks.length() > 0) {
+            sb.append("\n## 相關連結\n\n")
+            for (i in 0 until refLinks.length()) {
+                val rl = refLinks.optJSONObject(i) ?: continue
+                val rlUrl = rl.optString("url", "").trim()
+                val rlTitle = rl.optString("title", rlUrl).trim().ifBlank { rlUrl }
+                if (rlUrl.startsWith("http://") || rlUrl.startsWith("https://")) {
+                    sb.append("- [$rlTitle]($rlUrl)\n")
+                }
+            }
+        }
+
         val payload = JSONObject()
             .put("schema_version", 2)
             .put("one_line_summary", oneLine)
             .put("limited_note", structured.optString("limited_note", ""))
             .put("key_points", kps)
             .put("key_info", structured.optJSONArray("key_info") ?: JSONArray())
+            .put("reference_links", refLinks)
             .put("key_frames", keyFrames)
             .put("transcript", structured.optJSONArray("transcript") ?: JSONArray())
             .put("fact_check", JSONObject())

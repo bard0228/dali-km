@@ -66,12 +66,18 @@ export interface ExecutionStats {
   token_estimated?: boolean;
 }
 
+export interface StructuredReferenceLink {
+  title: string;
+  url: string;
+}
+
 export interface StructuredPayload {
   schema_version?: number;
   one_line_summary?: string;
   limited_note?: string;
   key_points?: StructuredKeyPoint[];
   key_info?: StructuredKeyInfo[];
+  reference_links?: StructuredReferenceLink[];
   key_frames?: StructuredKeyFrame[];
   transcript?: StructuredTranscriptLine[];
   fact_check?: {
@@ -79,6 +85,36 @@ export interface StructuredPayload {
     items?: StructuredFactCheckItem[];
   };
   execution_stats?: ExecutionStats;
+}
+
+export function resolveDisplaySourceType(sourceType: string, sourceUrl = ''): string {
+  const st = (sourceType || '').trim().toLowerCase();
+  const low = (sourceUrl || '').trim().toLowerCase();
+  if (low.includes('x.com/') || low.includes('twitter.com/')) return 'x';
+  if (low.includes('threads.com/') || low.includes('threads.net/')) return 'threads';
+  if (low.includes('facebook.com/') || low.includes('fb.watch/')) return 'facebook';
+  if (low.includes('instagram.com/') || st === 'instagram') return 'ig_video';
+  return st || 'article';
+}
+
+export function isVideoSourceType(sourceType: string, sourceUrl = ''): boolean {
+  const resolved = resolveDisplaySourceType(sourceType, sourceUrl);
+  return resolved === 'youtube' || resolved === 'ig_video' || resolved === 'podcast';
+}
+
+export function formatCompactUrl(rawUrl: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.replace(/^www\./i, '');
+    const path = u.pathname === '/' ? '' : u.pathname;
+    const compact = `${host}${path}`;
+    return compact.length > 46 ? `${compact.slice(0, 43)}...` : compact;
+  } catch {
+    const stripped = trimmed.replace(/^https?:\/\/(?:www\.)?/i, '');
+    return stripped.length > 46 ? `${stripped.slice(0, 43)}...` : stripped;
+  }
 }
 
 export function formatDurationMs(ms: number): string {

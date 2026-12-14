@@ -6,6 +6,7 @@ export interface DaliNativeBridgeApi {
   processUrlInEdgeHarvester?: (payloadJson: string) => void;
   cancelEdgeHarvester?: () => void;
   readClipboardText?: () => string;
+  openExternalUrl?: (url: string) => void;
 }
 
 export interface NativeProgressEvent {
@@ -38,4 +39,18 @@ export function isNativeApkEnv(): boolean {
   } catch {
     return false;
   }
+}
+
+export function openExternalUrl(url: string): void {
+  const target = (url || '').trim();
+  if (!target) return;
+  try {
+    if (isNativeApkEnv() && window.DaliNativeBridge?.openExternalUrl) {
+      window.DaliNativeBridge.openExternalUrl(target);
+      return;
+    }
+  } catch {
+    // fallback to browser window.open
+  }
+  window.open(target, '_blank', 'noopener,noreferrer');
 }

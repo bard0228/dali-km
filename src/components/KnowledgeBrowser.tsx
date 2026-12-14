@@ -10,15 +10,19 @@ import {
 import {
   buildYouTubeTimestampUrl,
   extractStructuredJson,
+  formatCompactUrl,
   formatDurationMs,
   formatNoteForLineShare,
   isImageAsset,
+  isVideoSourceType,
   parseNoteSections,
   resolveAssetRepoPath,
+  resolveDisplaySourceType,
   stripFrontmatter,
   type SearchIndexEntry,
   type SearchIndexPayload,
 } from '../lib/kbTypes';
+import { openExternalUrl } from '../lib/nativeBridge';
 import { DEFAULT_GEMINI_MODEL, isGithubConfigured, type ByokSettings } from '../lib/storage';
 import {
   IconCheck,
@@ -48,6 +52,9 @@ const TYPE_FILTERS = [
   'all',
   'youtube',
   'ig_video',
+  'x',
+  'threads',
+  'facebook',
   'article',
   'podcast',
   'screenshot',
@@ -59,7 +66,11 @@ const TYPE_FILTERS = [
 const TYPE_LABEL_MAP: Record<string, string> = {
   all: '全部',
   youtube: 'YouTube',
-  ig_video: 'IG/短片',
+  ig_video: 'IG',
+  instagram: 'IG',
+  x: 'X',
+  threads: 'Threads',
+  facebook: 'Facebook',
   article: '文章',
   podcast: 'Podcast',
   screenshot: '截圖',
@@ -313,6 +324,27 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
     }
   }, [isActive, configured, fetchIndex]);
 
+  const listScrollYRef = useRef(0);
+  const shouldRestoreScrollRef = useRef(false);
+
+  const closeNote = useCallback(() => {
+    shouldRestoreScrollRef.current = true;
+    setViewAnimDir('left');
+    setActiveNote(null);
+  }, []);
+
+  useEffect(() => {
+    if (activeNote === null && shouldRestoreScrollRef.current) {
+      shouldRestoreScrollRef.current = false;
+      const targetY = listScrollYRef.current;
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          window.scrollTo({ top: targetY, behavior: 'auto' });
+        });
+      });
+    }
+  }, [activeNote]);
+
   useEffect(() => {
     onRegisterBackHandler?.(() => {
       if (deleteTarget && !deleting) {
@@ -324,13 +356,12 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
         return true;
       }
       if (activeNote) {
-        setViewAnimDir('left');
-        setActiveNote(null);
+        closeNote();
         return true;
       }
       return false;
     });
-  }, [onRegisterBackHandler, lightboxUrl, activeNote, deleteTarget, deleting]);
+  }, [onRegisterBackHandler, lightboxUrl, activeNote, deleteTarget, deleting, closeNote]);
 
   useEffect(() => {
     return () => {
@@ -340,6 +371,7 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
 
   const openNote = useCallback(
     async (entry: SearchIndexEntry) => {
+      listScrollYRef.current = window.scrollY || document.documentElement.scrollTop || 0;
       setViewAnimDir('right');
       setActiveNote(entry);
       setDetailTab('summary');
@@ -402,7 +434,8 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
     if (!indexData) return [];
     const q = query.trim().toLowerCase();
     return indexData.notes.filter((n) => {
-      if (typeFilter !== 'all' && n.source_type !== typeFilter) return false;
+      const displayType = resolveDisplaySourceType(n.source_type, n.source_url);
+      if (typeFilter !== 'all' && displayType !== typeFilter) return false;
       if (tagFilter && !n.tags.includes(tagFilter)) return false;
       if (!q) return true;
       return (
@@ -411,6 +444,7 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
         (n.one_line_summary || '').toLowerCase().includes(q) ||
         n.excerpt.toLowerCase().includes(q) ||
         n.category.toLowerCase().includes(q) ||
+        (n.source_url || '').toLowerCase().includes(q) ||
         n.tags.some((t) => t.toLowerCase().includes(q))
       );
     });
@@ -636,10 +670,7 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
       >
         <div className="flex items-center justify-between gap-2">
           <button
-            onClick={() => {
-              setViewAnimDir('left');
-              setActiveNote(null);
-            }}
+            onClick={closeNote}
             className="text-xs tracking-[0.14em] text-[#9A9E9C] hover:text-[#F4F4F0] uppercase"
           >
             ← 返回知識列表
@@ -684,7 +715,10 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
         >
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#9A9E9C]">
             <span className="px-2 py-0.5 border border-[#252A2C] uppercase">
-              {TYPE_LABEL_MAP[activeNote.source_type] || activeNote.source_type}
+              {(() => {
+                const dt = resolveDisplaySourceType(activeNote.source_type, activeNote.source_url);
+                return TYPE_LABEL_MAP[dt] || dt;
+              })()}
             </span>
             <span className="px-2 py-0.5 border border-[#252A2C] text-[#6FA88B]">
               {activeNote.category}
@@ -738,8 +772,10 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
           {activeNote.source_url && (
             <a
               href={activeNote.source_url}
-              target="_blank"
-              rel="noreferrer"
+              onClick={(e) => {
+                e.preventDefault();
+                openExternalUrl(activeNote.source_url);
+              }}
               className="block text-xs text-[#6FA88B] underline truncate"
             >
               {activeNote.source_url}
@@ -844,25 +880,35 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
                             </div>
                             <ul className="space-y-2">
                               {grp.items.map((kp, idx) => {
-                                const jumpUrl = kp.timestamp
-                                  ? buildYouTubeTimestampUrl(activeNote.source_url, kp.timestamp)
+                                const isVideoNote =
+                                  isVideoSourceType(activeNote.source_type, activeNote.source_url) ||
+                                  (structured.key_frames?.length ?? 0) > 0;
+                                const isClockTs = /^\d{1,2}:\d{2}(?::\d{2})?$/.test(
+                                  (kp.timestamp || '').trim()
+                                );
+                                const visibleTs =
+                                  kp.timestamp && (isVideoNote || !isClockTs) ? kp.timestamp : '';
+                                const jumpUrl = visibleTs
+                                  ? buildYouTubeTimestampUrl(activeNote.source_url, visibleTs)
                                   : null;
                                 return (
                                   <li key={idx} className="p-2.5 bg-[#0B0D0F] border border-[#1E2224] space-y-1">
                               <div className="flex items-start gap-2">
-                                {kp.timestamp &&
+                                {visibleTs &&
                                   (jumpUrl ? (
                                     <a
                                       href={jumpUrl}
-                                      target="_blank"
-                                      rel="noreferrer"
+                                      onClick={(e) => {
+                                        e.preventDefault();
+                                        openExternalUrl(jumpUrl);
+                                      }}
                                       className="shrink-0 px-1.5 py-0.5 text-[10px] bg-[#16261E] border border-[#253B30] text-[#6FA88B] hover:underline"
                                     >
-                                      {kp.timestamp}
+                                      {visibleTs}
                                     </a>
                                   ) : (
                                     <span className="shrink-0 px-1.5 py-0.5 text-[10px] bg-[#16261E] border border-[#253B30] text-[#6FA88B]">
-                                      {kp.timestamp}
+                                      {visibleTs}
                                     </span>
                                   ))}
                                 <span className="text-xs font-medium text-[#F4F4F0] leading-snug">
@@ -899,6 +945,38 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
                             <span className="text-[#6FA88B] shrink-0">{ki.label}</span>
                             <span className="text-[#D4D6D4] text-right">{ki.value}</span>
                           </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {structured.reference_links && structured.reference_links.length > 0 && (
+                    <div
+                      className="space-y-1.5 pt-1 dj-deal-card"
+                      style={{ '--deal-idx': groupedKeyPoints.length + 2 } as React.CSSProperties}
+                    >
+                      <div className="text-[10px] tracking-[0.14em] text-[#9A9E9C] uppercase">
+                        文章內重要連結
+                      </div>
+                      <div className="grid grid-cols-1 gap-1.5">
+                        {structured.reference_links.map((rl, idx) => (
+                          <a
+                            key={idx}
+                            href={rl.url}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              openExternalUrl(rl.url);
+                            }}
+                            className="flex items-center justify-between gap-2 p-2 bg-[#0B0D0F] border border-[#1E2224] hover:border-[#6FA88B] text-xs transition-colors"
+                          >
+                            <span className="inline-flex items-center gap-1.5 text-[#6FA88B] truncate">
+                              <IconLink className="w-3 h-3 shrink-0" />
+                              <span className="truncate">{rl.title || formatCompactUrl(rl.url)}</span>
+                            </span>
+                            <span className="text-[10px] text-[#6E7371] shrink-0 truncate max-w-[140px]">
+                              {formatCompactUrl(rl.url)}
+                            </span>
+                          </a>
                         ))}
                       </div>
                     </div>
@@ -948,8 +1026,10 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
                                 {jumpUrl ? (
                                   <a
                                     href={jumpUrl}
-                                    target="_blank"
-                                    rel="noreferrer"
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      openExternalUrl(jumpUrl);
+                                    }}
                                     className="px-1.5 py-0.5 text-[10px] bg-[#16261E] border border-[#253B30] text-[#6FA88B] hover:underline"
                                   >
                                     {tp.location} ↗
@@ -1116,8 +1196,10 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
                               <a
                                 key={sIdx}
                                 href={src.url}
-                                target="_blank"
-                                rel="noreferrer"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  openExternalUrl(src.url);
+                                }}
                                 className="inline-flex items-center gap-1 text-[10px] text-[#6FA88B] underline truncate max-w-[200px]"
                               >
                                 <IconLink className="w-2.5 h-2.5 shrink-0" />
@@ -1343,7 +1425,11 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
             >
               <div className="flex items-center justify-between gap-2 text-[10px] text-[#9A9E9C]">
                 <span className="uppercase tracking-wider">
-                  {TYPE_LABEL_MAP[n.source_type] || n.source_type} · {n.category}
+                  {(() => {
+                    const dt = resolveDisplaySourceType(n.source_type, n.source_url);
+                    return TYPE_LABEL_MAP[dt] || dt;
+                  })()}{' '}
+                  · {n.category}
                 </span>
                 <div className="flex items-center gap-2 shrink-0">
                   <span>{n.created_at.slice(0, 10)}</span>
@@ -1363,6 +1449,21 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
               <div className="text-sm font-medium text-[#F4F4F0] leading-snug">
                 {n.title}
               </div>
+              {n.source_url && (
+                <a
+                  href={n.source_url}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openExternalUrl(n.source_url);
+                  }}
+                  className="inline-flex items-center gap-1 max-w-full text-[11px] text-[#6FA88B] hover:underline"
+                  title={n.source_url}
+                >
+                  <IconLink className="w-3 h-3 shrink-0" />
+                  <span className="truncate">{formatCompactUrl(n.source_url)}</span>
+                </a>
+              )}
               {(n.one_line_summary || n.user_summary) && (
                 <p className="text-xs text-[#6FA88B] line-clamp-2">
                   {n.one_line_summary || `「${n.user_summary}」`}
