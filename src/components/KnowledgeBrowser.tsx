@@ -6,13 +6,13 @@ import {
   getVaultAssetBlobUrl,
   getVaultFileText,
   putVaultFile,
+  triggerIngestWorkflow,
 } from '../lib/githubApi';
 import {
   buildYouTubeTimestampUrl,
   extractStructuredJson,
   formatCompactUrl,
   formatDurationMs,
-  formatNoteForLineShare,
   isImageAsset,
   isVideoSourceType,
   parseNoteSections,
@@ -22,12 +22,17 @@ import {
   type SearchIndexEntry,
   type SearchIndexPayload,
 } from '../lib/kbTypes';
-import { openExternalUrl } from '../lib/nativeBridge';
-import { DEFAULT_GEMINI_MODEL, isGithubConfigured, type ByokSettings } from '../lib/storage';
+import { isNativeApkEnv, openExternalUrl } from '../lib/nativeBridge';
+import {
+  DEFAULT_GEMINI_MODEL,
+  isGithubConfigured,
+  nowTaipeiIso,
+  nowTaipeiStamp,
+  type ByokSettings,
+} from '../lib/storage';
 import {
   IconCheck,
   IconClose,
-  IconCopy,
   IconDownload,
   IconFrame,
   IconLink,
@@ -459,31 +464,92 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
     return map;
   }, [assetUrls]);
 
-  const handleCopyLine = async () => {
-    if (!activeNote) return;
-    const text = formatNoteForLineShare(
-      activeNote.title,
-      activeNote.source_url,
-      structured,
-      parsedSections.summaryBullets
-    );
+  const [reanalyzing, setReanalyzing] = useState(false);
+
+  const handleReanalyze = async () => {
+    if (!activeNote || reanalyzing) return;
+    const url = (activeNote.source_url || '').trim();
+    if (!url) {
+      showToast('此筆記無來源網址，無法自動重新分析');
+      return;
+    }
+    setReanalyzing(true);
     try {
-      await navigator.clipboard.writeText(text);
-      showToast('已複製 LINE 精華格式');
-    } catch {
-      showToast('複製失敗，請手動選取');
+      const resolvedType = resolveDisplaySourceType(activeNote.source_type, url);
+      const isNativeEdgeType =
+        resolvedType === 'youtube' ||
+        resolvedType === 'ig_video' ||
+        resolvedType === 'x' ||
+        resolvedType === 'threads' ||
+        resolvedType === 'facebook';
+
+      if (isNativeApkEnv() && isNativeEdgeType && window.DaliNativeBridge?.processUrlInEdgeHarvester) {
+        try {
+          window.DaliNativeBridge.syncSettings?.(JSON.stringify(settings));
+        } catch {
+          // ignore
+        }
+        window.DaliNativeBridge.processUrlInEdgeHarvester(
+          JSON.stringify({
+            source_type: resolvedType === 'youtube' ? 'youtube' : resolvedType === 'ig_video' ? 'ig_video' : 'article',
+            source_url: url,
+            title: '',
+            tags: activeNote.tags || [],
+            user_summary: activeNote.user_summary || '',
+            detail_level: settings.defaultDetailLevel || 'detailed',
+            ai_provider: settings.aiProvider || 'gemini',
+            gemini_model: settings.geminiModel || DEFAULT_GEMINI_MODEL,
+          })
+        );
+        showToast('已啟動手機端重新分析，請查看上方進度通知');
+        return;
+      }
+
+      const stamp = nowTaipeiStamp();
+      const taskJson: Record<string, unknown> = {
+        source_type: resolvedType,
+        source_url: url,
+        tags: activeNote.tags || [],
+        user_summary: activeNote.user_summary || '',
+        detail_level: settings.defaultDetailLevel || 'detailed',
+        ai_provider: settings.aiProvider || 'gemini',
+        gemini_model: settings.geminiModel || DEFAULT_GEMINI_MODEL,
+        created_at: nowTaipeiIso(),
+      };
+      const taskPath = `inbox/pending/${stamp}_${resolvedType}.json`;
+      await putVaultFile(
+        settings,
+        taskPath,
+        utf8ToBase64(JSON.stringify(taskJson, null, 2)),
+        `reanalyze(${resolvedType}): ${activeNote.id}`
+      );
+      await triggerIngestWorkflow(settings, `reanalyze:${url}`);
+      showToast('已送出雲端重新分析，約 1~2 分鐘後重新整理檢索');
+    } catch (err) {
+      showToast(err instanceof Error ? `重新分析失敗：${err.message}` : '重新分析失敗');
+    } finally {
+      setReanalyzing(false);
     }
   };
 
   const handleDownloadMd = () => {
     if (!activeNote || !noteRawMd) return;
+    const filename = `${activeNote.id}.md`;
+    if (isNativeApkEnv() && window.DaliNativeBridge?.saveMarkdownFile) {
+      const ok = window.DaliNativeBridge.saveMarkdownFile(filename, noteRawMd);
+      showToast(ok ? `已儲存 ${filename} 至手機「下載」資料夾` : '儲存 .md 失敗');
+      return;
+    }
     const blob = new Blob([noteRawMd], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${activeNote.id}.md`;
+    a.download = filename;
+    document.body.appendChild(a);
     a.click();
+    document.body.removeChild(a);
     URL.revokeObjectURL(url);
+    showToast(`已下載 ${filename}`);
   };
 
   const handleConfirmDelete = async () => {
@@ -678,11 +744,11 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={handleCopyLine}
-              className="h-7 flex items-center justify-center gap-1 text-[11px] px-2 border border-[#252A2C] text-[#9A9E9C] hover:border-[#6FA88B] hover:text-[#F4F4F0]"
+              onClick={handleReanalyze}
+              disabled={reanalyzing || !activeNote.source_url}
+              className="h-7 flex items-center justify-center gap-1 text-[11px] px-2 border border-[#252A2C] text-[#9A9E9C] hover:border-[#6FA88B] hover:text-[#F4F4F0] disabled:opacity-45"
             >
-              <IconCopy className="w-3 h-3" />
-              <span>複製 LINE</span>
+              <span>{reanalyzing ? '啟動中...' : '重新分析'}</span>
             </button>
             <button
               type="button"

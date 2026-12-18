@@ -3,6 +3,7 @@ package tw.dali.km
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,7 +11,9 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Message
+import android.provider.MediaStore
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -259,7 +262,39 @@ class MainActivity : AppCompatActivity() {
         fun isNativeApp(): Boolean = true
 
         @JavascriptInterface
-        fun getAppVersion(): String = "2.0.17"
+        fun getAppVersion(): String = "2.0.18"
+
+        @JavascriptInterface
+        fun saveMarkdownFile(filename: String, content: String): Boolean {
+            return try {
+                val safeName = filename.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "note.md" }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                        put(MediaStore.Downloads.MIME_TYPE, "text/markdown")
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: return false
+                    contentResolver.openOutputStream(uri)?.use { os ->
+                        os.write(content.toByteArray(Charsets.UTF_8))
+                    } ?: return false
+                } else {
+                    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    dir.mkdirs()
+                    java.io.File(dir, safeName).writeText(content, Charsets.UTF_8)
+                }
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "已儲存至「下載」資料夾：$safeName", Toast.LENGTH_SHORT).show()
+                }
+                true
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "儲存失敗：${e.message ?: "未知錯誤"}", Toast.LENGTH_SHORT).show()
+                }
+                false
+            }
+        }
 
         @JavascriptInterface
         fun openExternalUrl(url: String) {

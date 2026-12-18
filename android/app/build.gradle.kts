@@ -11,8 +11,8 @@ android {
         applicationId = "tw.dali.km"
         minSdk = 26
         targetSdk = 35
-        versionCode = 217
-        versionName = "2.0.17"
+        versionCode = 218
+        versionName = "2.0.18"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

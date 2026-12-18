@@ -7,6 +7,7 @@ export interface DaliNativeBridgeApi {
   cancelEdgeHarvester?: () => void;
   readClipboardText?: () => string;
   openExternalUrl?: (url: string) => void;
+  saveMarkdownFile?: (filename: string, content: string) => boolean;
 }
 
 export interface NativeProgressEvent {
@@ -41,7 +42,7 @@ export function isNativeApkEnv(): boolean {
   }
 }
 
-export const REQUIRED_NATIVE_APK_VERSION = '2.0.17';
+export const REQUIRED_NATIVE_APK_VERSION = '2.0.18';
 
 export function getInstalledApkVersion(): string | null {
   try {

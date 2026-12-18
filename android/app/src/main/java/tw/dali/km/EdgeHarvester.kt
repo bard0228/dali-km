@@ -2,6 +2,7 @@ package tw.dali.km
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.util.Base64
 import com.yausername.ffmpeg.FFmpeg
@@ -358,8 +359,9 @@ object EdgeHarvester {
                         onProgress("keyframes", "依 AI 時間戳擷取 YouTube 重點畫面（最多 20 張）...")
                         ensureInitialized(context)
                         val keyPoints = structured.optJSONArray("key_points") ?: JSONArray()
-                        keyFrames = extractYoutubeKeyFramesForSubtitlePath(
-                            sourceUrl = sourceUrl,
+                        val canonicalUrl = "https://www.youtube.com/watch?v=$videoId"
+                        val kfPair = extractYoutubeKeyFramesForSubtitlePath(
+                            sourceUrl = canonicalUrl,
                             videoId = videoId,
                             keyPoints = keyPoints,
                             workDir = workDir,
@@ -368,80 +370,148 @@ object EdgeHarvester {
                             processId = processId,
                             cancelled = cancelled
                         )
+                        keyFrames = kfPair.first
+                        if (kfPair.second.isNotBlank()) {
+                            val prevNote = structured.optString("limited_note", "").trim()
+                            structured.put(
+                                "limited_note",
+                                listOf(prevNote, kfPair.second).filter { it.isNotBlank() }.joinToString("；")
+                            )
+                        }
                     }
                 } else {
-                    // 2. Fallback: download video + Gemini multimodal analysis
+                    // 2. Fallback: Gemini native YouTube URL multimodal analysis (no download required)
                     if (geminiKey.isBlank()) {
-                        throw IllegalStateException("此影片無公開字幕，需使用 Gemini API 下載影片進行多模態分析，請先在「04 設定」填入 Gemini API Key。")
+                        throw IllegalStateException("此影片無公開字幕，需使用 Gemini API 進行多模態分析，請先在「04 設定」填入 Gemini API Key。")
                     }
                     hasVideoContent = true
                     usedProvider = "gemini"
                     usedModel = geminiModel
-                    onProgress("downloading", "此影片無公開字幕，改用手機端下載影片（<=480p）...")
-                    ensureInitialized(context)
-                    checkCancelled(cancelled)
-                    var isAudioOnly = false
-                    var mediaFile = try {
-                        downloadVideoWithYtDlp(sourceUrl, workDir, processId)
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (mediaFile == null && !isIgUrl) {
-                        checkCancelled(cancelled)
-                        onProgress("downloading", "影片超過 45MB 或無適合畫質，改為下載純音訊進行語音分析...")
-                        mediaFile = try {
-                            downloadAudioWithYtDlp(sourceUrl, workDir, processId)
-                        } catch (_: Exception) {
-                            null
-                        }
-                        if (mediaFile != null) isAudioOnly = true
-                    }
-                    if (mediaFile == null) {
-                        if (isIgUrl && igOgDesc.isNotBlank()) {
-                            hasVideoContent = false
-                            onProgress("gemini", "無法下載 IG/FB 影片，改以貼文說明進行結構化分析...")
-                            val igText = listOf(scrapedTitle, igOgDesc).filter { it.isNotBlank() }.joinToString("\n\n")
-                            structured = analyzeTextWithGemini(
-                                transcriptText = igText,
-                                titleHint = customTitle.ifBlank { scrapedTitle },
+                    var directYtDone = false
+                    var directYtErr = ""
+                    if (videoId != null) {
+                        val canonicalUrl = "https://www.youtube.com/watch?v=$videoId"
+                        onProgress("gemini", "此影片無公開字幕，直接交由 Gemini ($geminiModel) 多模態分析 YouTube 連結...")
+                        try {
+                            structured = analyzeYoutubeUrlDirectlyWithGemini(
+                                youtubeUrl = canonicalUrl,
+                                titleHint = customTitle.ifBlank { oembedTitle },
                                 apiKey = geminiKey,
                                 model = geminiModel,
                                 userSummary = userSummary,
                                 detailLevel = detailLevel,
-                                processId = processId,
-                                isVideoSource = false
+                                processId = processId
                             )
-                        } else {
-                            throw IllegalStateException("無法下載影片或音訊，請確認連結是否有效或是否需要登入。")
-                        }
-                    } else {
-                        checkCancelled(cancelled)
-                        onProgress(
-                            "gemini",
-                            if (isAudioOnly) "上傳音訊至 Gemini ($geminiModel) 進行語音結構化分析..."
-                            else "上傳影片至 Gemini ($geminiModel) 進行多模態聽覺+視覺分析..."
-                        )
-                        val fileUri = uploadToGeminiFileApi(mediaFile, geminiKey, processId, cancelled)
-                        checkCancelled(cancelled)
-                        val combinedSummary = if (igOgDesc.isNotBlank()) {
-                            listOf("IG 貼文說明：$igOgDesc", userSummary).filter { it.isNotBlank() }.joinToString("\n")
-                        } else {
-                            userSummary
-                        }
-                        structured = analyzeMediaWithGemini(
-                            fileUri = fileUri,
-                            apiKey = geminiKey,
-                            model = geminiModel,
-                            userSummary = combinedSummary,
-                            detailLevel = detailLevel,
-                            processId = processId
-                        )
-
-                        checkCancelled(cancelled)
-                        if (!isAudioOnly) {
-                            onProgress("keyframes", "依 AI 時間戳在本機擷取重點畫面...")
+                            directYtDone = true
+                            checkCancelled(cancelled)
+                            onProgress("keyframes", "依 AI 時間戳擷取 YouTube 重點畫面（最多 20 張）...")
+                            ensureInitialized(context)
                             val keyPoints = structured.optJSONArray("key_points") ?: JSONArray()
-                            keyFrames = extractKeyFrames(mediaFile, keyPoints, workDir, noteId, monthDir)
+                            val kfPair = extractYoutubeKeyFramesForSubtitlePath(
+                                sourceUrl = canonicalUrl,
+                                videoId = videoId,
+                                keyPoints = keyPoints,
+                                workDir = workDir,
+                                noteId = noteId,
+                                monthDir = monthDir,
+                                processId = processId,
+                                cancelled = cancelled
+                            )
+                            keyFrames = kfPair.first
+                            if (kfPair.second.isNotBlank()) {
+                                val prevNote = structured.optString("limited_note", "").trim()
+                                structured.put(
+                                    "limited_note",
+                                    listOf(prevNote, kfPair.second).filter { it.isNotBlank() }.joinToString("；")
+                                )
+                            }
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            directYtErr = e.message ?: "Gemini 直讀失敗"
+                        }
+                    }
+
+                    if (!directYtDone) {
+                        val dlUrl = if (videoId != null) "https://www.youtube.com/watch?v=$videoId" else sourceUrl
+                        onProgress(
+                            "downloading",
+                            if (directYtErr.isNotBlank()) "Gemini 直讀受限，改用手機端下載影片（<=480p）..."
+                            else "此影片無公開字幕，改用手機端下載影片（<=480p）..."
+                        )
+                        ensureInitialized(context)
+                        checkCancelled(cancelled)
+                        var isAudioOnly = false
+                        var videoDlErr = ""
+                        var mediaFile = try {
+                            downloadVideoWithYtDlp(dlUrl, workDir, processId)
+                        } catch (e: Exception) {
+                            videoDlErr = e.message ?: "影片下載失敗"
+                            null
+                        }
+                        var audioDlErr = ""
+                        if (mediaFile == null && !isIgUrl) {
+                            checkCancelled(cancelled)
+                            onProgress("downloading", "影片下載受限，改為下載純音訊進行語音分析...")
+                            mediaFile = try {
+                                downloadAudioWithYtDlp(dlUrl, workDir, processId)
+                            } catch (e: Exception) {
+                                audioDlErr = e.message ?: "音訊下載失敗"
+                                null
+                            }
+                            if (mediaFile != null) isAudioOnly = true
+                        }
+                        if (mediaFile == null) {
+                            if (isIgUrl && igOgDesc.isNotBlank()) {
+                                hasVideoContent = false
+                                onProgress("gemini", "無法下載 IG/FB 影片，改以貼文說明進行結構化分析...")
+                                val igText = listOf(scrapedTitle, igOgDesc).filter { it.isNotBlank() }.joinToString("\n\n")
+                                structured = analyzeTextWithGemini(
+                                    transcriptText = igText,
+                                    titleHint = customTitle.ifBlank { scrapedTitle },
+                                    apiKey = geminiKey,
+                                    model = geminiModel,
+                                    userSummary = userSummary,
+                                    detailLevel = detailLevel,
+                                    processId = processId,
+                                    isVideoSource = false
+                                )
+                            } else {
+                                val detail = listOf(
+                                    if (directYtErr.isNotBlank()) "Gemini 直讀：$directYtErr" else "",
+                                    if (videoDlErr.isNotBlank()) "影片下載：${videoDlErr.take(120)}" else "",
+                                    if (audioDlErr.isNotBlank()) "音訊下載：${audioDlErr.take(120)}" else ""
+                                ).filter { it.isNotBlank() }.joinToString(" | ")
+                                throw IllegalStateException("無法分析或下載此影片（${detail.ifBlank { "請確認連結是否公開有效" }}）")
+                            }
+                        } else {
+                            checkCancelled(cancelled)
+                            onProgress(
+                                "gemini",
+                                if (isAudioOnly) "上傳音訊至 Gemini ($geminiModel) 進行語音結構化分析..."
+                                else "上傳影片至 Gemini ($geminiModel) 進行多模態聽覺+視覺分析..."
+                            )
+                            val fileUri = uploadToGeminiFileApi(mediaFile, geminiKey, processId, cancelled)
+                            checkCancelled(cancelled)
+                            val combinedSummary = if (igOgDesc.isNotBlank()) {
+                                listOf("IG 貼文說明：$igOgDesc", userSummary).filter { it.isNotBlank() }.joinToString("\n")
+                            } else {
+                                userSummary
+                            }
+                            structured = analyzeMediaWithGemini(
+                                fileUri = fileUri,
+                                apiKey = geminiKey,
+                                model = geminiModel,
+                                userSummary = combinedSummary,
+                                detailLevel = detailLevel,
+                                processId = processId
+                            )
+
+                            checkCancelled(cancelled)
+                            if (!isAudioOnly) {
+                                onProgress("keyframes", "依 AI 時間戳在本機擷取重點畫面...")
+                                val keyPoints = structured.optJSONArray("key_points") ?: JSONArray()
+                                keyFrames = extractKeyFrames(mediaFile, keyPoints, workDir, noteId, monthDir)
+                            }
                         }
                     }
                 }
@@ -487,7 +557,11 @@ object EdgeHarvester {
                 .ifBlank { oembedTitle }
                 .ifBlank { "手機端影音筆記" }
             val finalCat = structured.optString("category", "影音筆記").ifBlank { "影音筆記" }
-            val mergedTags = mergeTags(tagsArr, structured.optJSONArray("tags"))
+            val mergedTags = mergeTags(tagsArr, structured.optJSONArray("tags")).toMutableList().apply {
+                if (lowUrl.contains("/shorts/") && none { it.equals("Shorts", ignoreCase = true) }) {
+                    add("Shorts")
+                }
+            }
 
             val noteMd = buildStructuredMarkdown(
                 noteId = noteId,
@@ -929,7 +1003,6 @@ object EdgeHarvester {
                 addOption("--no-cache-dir")
                 addOption("--retries", "3")
                 addOption("--socket-timeout", "15")
-                addOption("--js-runtimes", "quickjs")
                 addOption("--skip-download")
                 addOption("--write-subs")
                 addOption("--write-auto-subs")
@@ -1039,7 +1112,6 @@ object EdgeHarvester {
             addOption("--no-cache-dir")
             addOption("--retries", "3")
             addOption("--socket-timeout", "20")
-            addOption("--js-runtimes", "quickjs")
             addOption("--extractor-args", "youtube:player_client=tv,ios,android")
             addOption("-f", "best[ext=mp4][height<=480]/best[height<=480]/best")
             addOption("--max-filesize", "45M")
@@ -1057,7 +1129,6 @@ object EdgeHarvester {
             addOption("--no-cache-dir")
             addOption("--retries", "3")
             addOption("--socket-timeout", "20")
-            addOption("--js-runtimes", "quickjs")
             addOption("--extractor-args", "youtube:player_client=tv,ios,android")
             addOption("-f", "worstaudio[ext=m4a]/bestaudio[ext=m4a]/bestaudio")
             addOption("--max-filesize", "120M")
@@ -1422,8 +1493,92 @@ object EdgeHarvester {
         }
     }
 
-    private fun extractYoutubeKeyFramesForSubtitlePath(
-        sourceUrl: String,
+    private fun analyzeYoutubeUrlDirectlyWithGemini(
+        youtubeUrl: String,
+        titleHint: String,
+        apiKey: String,
+        model: String,
+        userSummary: String,
+        detailLevel: String,
+        processId: String
+    ): JSONObject {
+        val key = apiKey.trim()
+        val countHint = if (detailLevel == "detailed") "10 到 20 條" else "5 到 8 條"
+        val prompt = """
+            你是專業的繁體中文（台灣用語）知識庫影音分析助理。
+            請觀看並聆聽這部 YouTube 影片，產出完整結構化筆記。
+            影片標題提示：${titleHint.ifBlank { "未提供" }}
+            使用者備忘：${userSummary.ifBlank { "無" }}
+            嚴格輸出單一 JSON 物件，欄位如下：
+            {
+              "title": "精簡繁體中文標題",
+              "one_line_summary": "一句話核心結論（40字以內）",
+              "category": "分類（如 AI科技、投資理財、影音筆記、生活健康）",
+              "tags": ["標籤1", "標籤2", "標籤3"],
+              "limited_note": "",
+              "key_points": [
+                {"section": "段落名稱", "point": "精煉重點", "detail": "1~3句補充說明", "timestamp": "MM:SS"}
+              ],
+              "key_info": [{"label": "關鍵數據/工具/人名", "value": "內容"}],
+              "reference_links": [{"title": "重要參考連結名稱", "url": "https://..."}],
+              "transcript": [{"t": "MM:SS", "s": "", "x": "完整逐字稿段落（依時間分段）"}]
+            }
+            要求：key_points 請列出 $countHint 並附正確 timestamp（MM:SS）；transcript 請依影片時間軸盡可能完整記錄講者內容。
+        """.trimIndent()
+
+        val body = JSONObject().put(
+            "contents",
+            JSONArray().put(
+                JSONObject().put(
+                    "parts",
+                    JSONArray()
+                        .put(
+                            JSONObject().put(
+                                "file_data",
+                                JSONObject().put("file_uri", youtubeUrl)
+                            )
+                        )
+                        .put(JSONObject().put("text", prompt))
+                )
+            )
+        ).put(
+            "generationConfig",
+            JSONObject()
+                .put("temperature", 0.2)
+                .put("responseMimeType", "application/json")
+        )
+
+        val req = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+            .addHeader("x-goog-api-key", key)
+            .tag(processId)
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(formatGeminiError("Gemini ($model) YouTube 直讀失敗", resp.code, raw, key))
+            }
+            val root = JSONObject(raw)
+            val text = root
+                .getJSONArray("candidates")
+                .getJSONObject(0)
+                .getJSONObject("content")
+                .getJSONArray("parts")
+                .getJSONObject(0)
+                .getString("text")
+            val parsed = parseJsonLenient(text)
+            val actualTokens = root.optJSONObject("usageMetadata")?.optInt("totalTokenCount", 0) ?: 0
+            val estimated = actualTokens <= 0
+            val tokens = if (!estimated) actualTokens else ((prompt.length + text.length) / 3).coerceAtLeast(1)
+            parsed.put("_total_tokens", tokens)
+            parsed.put("_token_estimated", estimated)
+            return parsed
+        }
+    }
+
+    private fun extractKeyFramesFromYoutubeStoryboard(
         videoId: String,
         keyPoints: JSONArray,
         workDir: File,
@@ -1433,7 +1588,131 @@ object EdgeHarvester {
         cancelled: AtomicBoolean
     ): JSONArray {
         val result = JSONArray()
-        if (cancelled.get()) return result
+        if (cancelled.get() || keyPoints.length() == 0) return result
+        try {
+            val watchReq = Request.Builder()
+                .url("https://www.youtube.com/watch?v=$videoId&hl=zh-TW")
+                .addHeader("User-Agent", CHROME_UA)
+                .tag(processId)
+                .get()
+                .build()
+            val html = http.newCall(watchReq).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.string() ?: "" else ""
+            }
+            val playerJson = extractBalancedJsonAfterMarker(html, "ytInitialPlayerResponse = ")
+                ?: extractBalancedJsonAfterMarker(html, "\"ytInitialPlayerResponse\":")
+                ?: return result
+            val spec = playerJson
+                .optJSONObject("storyboards")
+                ?.optJSONObject("playerStoryboardSpecRenderer")
+                ?.optString("spec", "")
+                ?.trim()
+                ?: ""
+            if (spec.isBlank()) return result
+            val durationSec = playerJson
+                .optJSONObject("videoDetails")
+                ?.optString("lengthSeconds", "0")
+                ?.toIntOrNull()
+                ?: 0
+
+            val parts = spec.split("|")
+            if (parts.size < 2) return result
+            val baseTemplate = parts[0]
+            // Pick highest resolution storyboard level (last entry)
+            val levelIndex = parts.size - 2
+            val levelTokens = parts.last().split("#")
+            if (levelTokens.size < 8) return result
+
+            val thumbW = levelTokens[0].toIntOrNull() ?: return result
+            val thumbH = levelTokens[1].toIntOrNull() ?: return result
+            val totalCount = levelTokens[2].toIntOrNull() ?: return result
+            val cols = levelTokens[3].toIntOrNull() ?: return result
+            val rows = levelTokens[4].toIntOrNull() ?: return result
+            var intervalMs = levelTokens[5].toLongOrNull() ?: 0L
+            val nameTemplate = levelTokens[6]
+            val sigh = levelTokens[7]
+            if (thumbW <= 0 || thumbH <= 0 || cols <= 0 || rows <= 0 || totalCount <= 0) return result
+            if (intervalMs <= 0L && durationSec > 0) {
+                intervalMs = (durationSec * 1000L) / totalCount.coerceAtLeast(1)
+            }
+            if (intervalMs <= 0L) intervalMs = 5000L
+
+            val framesPerSheet = cols * rows
+            val sheetCache = mutableMapOf<Int, Bitmap?>()
+            val seenSecs = mutableListOf<Int>()
+
+            try {
+                for (i in 0 until keyPoints.length()) {
+                    if (cancelled.get() || result.length() >= 20) break
+                    val kp = keyPoints.optJSONObject(i) ?: continue
+                    val ts = kp.optString("timestamp", "").trim()
+                    val sec = parseTimestampSeconds(ts) ?: continue
+                    if (seenSecs.any { kotlin.math.abs(it - sec) < 3 }) continue
+
+                    val frameIdx = ((sec * 1000L) / intervalMs).toInt().coerceIn(0, totalCount - 1)
+                    val sheetIdx = frameIdx / framesPerSheet
+                    val localIdx = frameIdx % framesPerSheet
+                    val row = localIdx / cols
+                    val col = localIdx % cols
+
+                    val sheetBmp = sheetCache.getOrPut(sheetIdx) {
+                        val sheetName = nameTemplate.replace("\$M", sheetIdx.toString())
+                        val sheetUrl = baseTemplate
+                            .replace("\$L", levelIndex.toString())
+                            .replace("\$N", sheetName) +
+                            (if (baseTemplate.contains("?")) "&" else "?") + "sigh=$sigh"
+                        try {
+                            val req = Request.Builder().url(sheetUrl).addHeader("User-Agent", CHROME_UA).tag(processId).get().build()
+                            http.newCall(req).execute().use { resp ->
+                                val bytes = resp.body?.bytes()
+                                if (resp.isSuccessful && bytes != null && bytes.size > 512) {
+                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                } else null
+                            }
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } ?: continue
+
+                    val cropX = col * thumbW
+                    val cropY = row * thumbH
+                    if (cropX + thumbW > sheetBmp.width || cropY + thumbH > sheetBmp.height) continue
+                    val cropped = Bitmap.createBitmap(sheetBmp, cropX, cropY, thumbW, thumbH)
+                    val outFile = File(workDir, "${noteId}_kf_${result.length() + 1}.jpg")
+                    ByteArrayOutputStream().use { bos ->
+                        cropped.compress(Bitmap.CompressFormat.JPEG, 88, bos)
+                        outFile.writeBytes(bos.toByteArray())
+                    }
+                    cropped.recycle()
+                    seenSecs.add(sec)
+                    result.put(
+                        JSONObject()
+                            .put("timestamp", ts)
+                            .put("caption", kp.optString("point", ""))
+                            .put("image_path", "../assets/$monthDir/${outFile.name}")
+                            .put("_local_path", outFile.absolutePath)
+                    )
+                }
+            } finally {
+                sheetCache.values.forEach { it?.recycle() }
+            }
+        } catch (_: Exception) {
+        }
+        return result
+    }
+
+    private fun extractYoutubeKeyFramesForSubtitlePath(
+        sourceUrl: String,
+        videoId: String,
+        keyPoints: JSONArray,
+        workDir: File,
+        noteId: String,
+        monthDir: String,
+        processId: String,
+        cancelled: AtomicBoolean
+    ): Pair<JSONArray, String> {
+        val result = JSONArray()
+        if (cancelled.get()) return Pair(result, "")
 
         // 1. Try direct progressive MP4 stream URL via yt-dlp -g + MediaMetadataRetriever (no full download)
         val streamUrl = try {
@@ -1442,7 +1721,6 @@ object EdgeHarvester {
                 addOption("--no-cache-dir")
                 addOption("--retries", "2")
                 addOption("--socket-timeout", "15")
-                addOption("--js-runtimes", "quickjs")
                 addOption("--extractor-args", "youtube:player_client=android,ios,tv")
                 addOption("-f", "18/best[ext=mp4][height<=360]/best[ext=mp4][height<=480]/best[height<=480]/best")
                 addOption("-g")
@@ -1494,33 +1772,26 @@ object EdgeHarvester {
             }
         }
 
-        if (result.length() > 0 || cancelled.get()) return result
+        if (result.length() > 0 || cancelled.get()) return Pair(result, "")
 
-        // 2. Fallback: download low-res <=360p MP4 locally (up to 120M for 30+ min videos) if stream seek failed
-        val videoFile = try {
-            val kfDir = File(workDir, "kf_dl").apply { mkdirs() }
-            val req = YoutubeDLRequest(sourceUrl).apply {
-                addOption("--no-playlist")
-                addOption("--no-cache-dir")
-                addOption("--retries", "2")
-                addOption("--socket-timeout", "20")
-                addOption("--js-runtimes", "quickjs")
-                addOption("--extractor-args", "youtube:player_client=android,ios,tv")
-                addOption("-f", "18/worst[ext=mp4][height>=240]/best[ext=mp4][height<=360]/best[height<=480]")
-                addOption("--max-filesize", "120M")
-                addOption("-o", File(kfDir, "kf_video.%(ext)s").absolutePath)
-            }
-            YoutubeDL.getInstance().execute(req, processId, null)
-            kfDir.listFiles()?.firstOrNull {
-                it.isFile && it.length() > 1024 && it.extension.lowercase() in setOf("mp4", "mkv", "webm")
-            }
-        } catch (_: Exception) {
-            null
+        // 2. Fallback: YouTube official Storyboard sprite sheets (fast, no yt-dlp required)
+        val storyboardFrames = extractKeyFramesFromYoutubeStoryboard(
+            videoId = videoId,
+            keyPoints = keyPoints,
+            workDir = workDir,
+            noteId = noteId,
+            monthDir = monthDir,
+            processId = processId,
+            cancelled = cancelled
+        )
+        if (storyboardFrames.length() > 0) {
+            return Pair(
+                storyboardFrames,
+                "高清串流截圖受限，已改用 YouTube 官方分鏡圖擷取 ${storyboardFrames.length()} 張重點畫面。"
+            )
         }
-        if (videoFile != null && !cancelled.get()) {
-            val localFrames = extractKeyFrames(videoFile, keyPoints, workDir, noteId, monthDir)
-            if (localFrames.length() > 0) return localFrames
-        }
+
+        if (cancelled.get()) return Pair(result, "")
 
         // 3. Final fallback: download YouTube thumbnail so keyframes are never empty
         val thumbCandidates = listOf(
@@ -1542,13 +1813,13 @@ object EdgeHarvester {
                                 .put("image_path", "../assets/$monthDir/${outFile.name}")
                                 .put("_local_path", outFile.absolutePath)
                         )
-                        return result
+                        return Pair(result, "串流與分鏡圖皆受限，僅保留 YouTube 影片封面。")
                     }
                 }
             } catch (_: Exception) {
             }
         }
-        return result
+        return Pair(result, "無法擷取此影片之重點畫面。")
     }
 
     private fun extractKeyFrames(
