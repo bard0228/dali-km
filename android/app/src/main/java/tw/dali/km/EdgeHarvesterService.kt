@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Base64
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,8 +19,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class EdgeHarvesterService : Service() {
 
@@ -28,18 +37,31 @@ class EdgeHarvesterService : Service() {
     private var currentProcessId: String? = null
     private var harvesterCancelled = AtomicBoolean(false)
     private var wakeLock: PowerManager.WakeLock? = null
+    private val activeDeleteCount = AtomicInteger(0)
+
+    private val ghHttp = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
+        .build()
 
     companion object {
         const val ACTION_START = "tw.dali.km.action.START_HARVEST"
         const val ACTION_CANCEL = "tw.dali.km.action.CANCEL_HARVEST"
+        const val ACTION_DELETE_NOTE = "tw.dali.km.action.DELETE_NOTE"
         const val EXTRA_PAYLOAD_JSON = "extra_payload_json"
+        const val EXTRA_DELETE_PAYLOAD_JSON = "extra_delete_payload_json"
         const val EXTRA_SETTINGS_JSON = "extra_settings_json"
 
+        private const val GH_API_BASE = "https://api.github.com"
         private const val CHANNEL_ID = "dali_edge_harvester_channel"
         private const val NOTIF_ID = 2014
 
         @Volatile
         private var progressListener: ((String, String) -> Unit)? = null
+
+        @Volatile
+        private var deleteResultListener: ((String, Boolean, String) -> Unit)? = null
 
         @Volatile
         var isRunning: Boolean = false
@@ -57,6 +79,10 @@ class EdgeHarvesterService : Service() {
             }
         }
 
+        fun setDeleteResultListener(listener: ((String, Boolean, String) -> Unit)?) {
+            deleteResultListener = listener
+        }
+
         private fun dispatchProgress(stage: String, message: String) {
             val listener = progressListener
             if (listener != null) {
@@ -64,6 +90,10 @@ class EdgeHarvesterService : Service() {
             } else if (stage == "done" || stage == "error" || stage == "cancelled") {
                 lastTerminalEvent = stage to message
             }
+        }
+
+        private fun dispatchDeleteResult(noteId: String, ok: Boolean, message: String) {
+            deleteResultListener?.invoke(noteId, ok, message)
         }
     }
 
@@ -79,14 +109,13 @@ class EdgeHarvesterService : Service() {
             ACTION_CANCEL -> {
                 cancelCurrentJob()
                 dispatchProgress("cancelled", "使用者已手動停止分析。")
-                stopForegroundCompat()
-                stopSelf()
+                maybeStopSelf()
                 return START_NOT_STICKY
             }
 
             ACTION_START -> {
                 val payloadJson = intent.getStringExtra(EXTRA_PAYLOAD_JSON) ?: run {
-                    stopSelf()
+                    maybeStopSelf()
                     return START_NOT_STICKY
                 }
                 val settings = parseSettings(intent.getStringExtra(EXTRA_SETTINGS_JSON) ?: "{}")
@@ -95,8 +124,26 @@ class EdgeHarvesterService : Service() {
                 return START_NOT_STICKY
             }
 
+            ACTION_DELETE_NOTE -> {
+                val payloadJson = intent.getStringExtra(EXTRA_DELETE_PAYLOAD_JSON) ?: run {
+                    maybeStopSelf()
+                    return START_NOT_STICKY
+                }
+                val settings = parseSettings(intent.getStringExtra(EXTRA_SETTINGS_JSON) ?: "{}")
+                val title = try {
+                    JSONObject(payloadJson).optString("title", "").trim()
+                } catch (_: Exception) {
+                    ""
+                }
+                startForegroundCompat(
+                    if (title.isNotBlank()) "正在背景刪除「$title」..." else "正在背景刪除分析紀錄..."
+                )
+                startDeleteJob(settings, payloadJson)
+                return START_NOT_STICKY
+            }
+
             else -> {
-                stopSelf()
+                maybeStopSelf()
                 return START_NOT_STICKY
             }
         }
@@ -130,10 +177,35 @@ class EdgeHarvesterService : Service() {
                 }
             } finally {
                 isRunning = false
-                releaseWakeLock()
-                stopForegroundCompat()
-                stopSelf()
+                maybeStopSelf()
             }
+        }
+    }
+
+    private fun startDeleteJob(settings: NativeSettings, payloadJson: String) {
+        activeDeleteCount.incrementAndGet()
+        acquireWakeLock()
+        scope.launch {
+            var noteId = ""
+            try {
+                val payload = JSONObject(payloadJson)
+                noteId = payload.optString("note_id", "").trim()
+                performBackgroundDelete(settings, payload)
+                dispatchDeleteResult(noteId, true, "已刪除分析紀錄與關聯圖片")
+            } catch (e: Exception) {
+                dispatchDeleteResult(noteId, false, e.message ?: "背景刪除失敗")
+            } finally {
+                activeDeleteCount.decrementAndGet()
+                maybeStopSelf()
+            }
+        }
+    }
+
+    private fun maybeStopSelf() {
+        if (!isRunning && activeDeleteCount.get() <= 0) {
+            releaseWakeLock()
+            stopForegroundCompat()
+            stopSelf()
         }
     }
 
@@ -145,7 +217,239 @@ class EdgeHarvesterService : Service() {
         harvesterJob = null
         EdgeHarvester.cancel(pid)
         isRunning = false
-        releaseWakeLock()
+    }
+
+    private fun performBackgroundDelete(settings: NativeSettings, payload: JSONObject) {
+        val notePath = payload.optString("note_path", "").trim()
+        val noteId = payload.optString("note_id", "").trim()
+        val sourceUrl = payload.optString("source_url", "").trim()
+        val rawAssetsArr = payload.optJSONArray("raw_assets") ?: JSONArray()
+
+        if (notePath.isNotBlank()) {
+            deleteVaultFile(settings, notePath, "chore(kb): delete note $noteId")
+        }
+
+        for (i in 0 until rawAssetsArr.length()) {
+            val raw = rawAssetsArr.optString(i, "").trim()
+            val clean = raw.replace(Regex("^(\\.\\./)+"), "").replace(Regex("^/+"), "")
+            if (clean.isBlank() || !clean.startsWith("assets/")) continue
+            try {
+                deleteVaultFile(settings, clean, "chore(kb): delete asset for $noteId")
+            } catch (_: Exception) {
+                // ignore missing or already removed assets
+            }
+        }
+
+        try {
+            val freshRaw = getVaultFileText(settings, "index/search-index.json")
+            val indexObj = JSONObject(freshRaw)
+            val notes = indexObj.optJSONArray("notes") ?: JSONArray()
+            val nextNotes = JSONArray()
+            for (i in 0 until notes.length()) {
+                val item = notes.optJSONObject(i) ?: continue
+                if (item.optString("id") != noteId) {
+                    nextNotes.put(item)
+                }
+            }
+            indexObj.put("notes", nextNotes)
+            indexObj.put("total", nextNotes.length())
+            putVaultFileText(
+                settings,
+                "index/search-index.json",
+                indexObj.toString(2) + "\n",
+                "chore(index): remove $noteId from search-index.json"
+            )
+        } catch (_: Exception) {
+            // best effort if index missing
+        }
+
+        val ytId = extractYoutubeVideoId(sourceUrl)
+        if (!ytId.isNullOrBlank()) {
+            try {
+                val rawCh = getVaultFileText(settings, "state/followed_channels.json")
+                val chObj = JSONObject(rawCh)
+                val channels = chObj.optJSONArray("channels") ?: JSONArray()
+                var changed = false
+                for (i in 0 until channels.length()) {
+                    val ch = channels.optJSONObject(i) ?: continue
+                    val seen = ch.optJSONArray("seen_video_ids") ?: continue
+                    val nextSeen = JSONArray()
+                    var chChanged = false
+                    for (j in 0 until seen.length()) {
+                        val id = seen.optString(j)
+                        if (id == ytId) {
+                            chChanged = true
+                            changed = true
+                        } else {
+                            nextSeen.put(id)
+                        }
+                    }
+                    if (chChanged) {
+                        ch.put("seen_video_ids", nextSeen)
+                    }
+                }
+                if (changed) {
+                    putVaultFileText(
+                        settings,
+                        "state/followed_channels.json",
+                        chObj.toString(2) + "\n",
+                        "chore(follow): unmark deleted video $ytId from seen_video_ids"
+                    )
+                }
+            } catch (_: Exception) {
+                // ignore if missing
+            }
+
+            try {
+                val rawEdge = getVaultFileText(settings, "state/pending_edge_videos.json")
+                val edgeObj = JSONObject(rawEdge)
+                val videos = edgeObj.optJSONArray("videos") ?: JSONArray()
+                val nextVideos = JSONArray()
+                var changed = false
+                for (i in 0 until videos.length()) {
+                    val v = videos.optJSONObject(i) ?: continue
+                    if (v.optString("video_id") == ytId) {
+                        changed = true
+                    } else {
+                        nextVideos.put(v)
+                    }
+                }
+                if (changed) {
+                    edgeObj.put("videos", nextVideos)
+                    putVaultFileText(
+                        settings,
+                        "state/pending_edge_videos.json",
+                        edgeObj.toString(2) + "\n",
+                        "chore(follow): remove deleted video $ytId from pending_edge_videos"
+                    )
+                }
+            } catch (_: Exception) {
+                // ignore if missing
+            }
+        }
+    }
+
+    private fun extractYoutubeVideoId(url: String): String? {
+        if (url.isBlank()) return null
+        val regex = Regex(
+            "(?:youtube\\.com/watch\\?.*?v=|youtu\\.be/|youtube\\.com/shorts/|youtube\\.com/live/|youtube\\.com/embed/)([A-Za-z0-9_-]{11})"
+        )
+        return regex.find(url)?.groupValues?.getOrNull(1)
+    }
+
+    private fun getVaultFileText(settings: NativeSettings, repoPath: String): String {
+        val clean = repoPath.replace(Regex("^/+"), "")
+        val branch = URLEncoder.encode(settings.githubBranch.ifBlank { "main" }, "UTF-8")
+        val url = "$GH_API_BASE/repos/${settings.githubOwner}/${settings.githubRepo}/contents/$clean?ref=$branch&_t=${System.currentTimeMillis()}"
+        val req = Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer ${settings.githubPat}")
+            .addHeader("Accept", "application/vnd.github+json")
+            .addHeader("X-GitHub-Api-Version", "2022-11-28")
+            .get()
+            .build()
+        ghHttp.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("讀取 $clean 失敗 (HTTP ${resp.code})")
+            }
+            val obj = JSONObject(raw)
+            val content = obj.optString("content", "").replace("\n", "").replace("\r", "")
+            val bytes = Base64.decode(content, Base64.DEFAULT)
+            return String(bytes, Charsets.UTF_8)
+        }
+    }
+
+    private fun putVaultFileText(
+        settings: NativeSettings,
+        repoPath: String,
+        content: String,
+        commitMessage: String
+    ) {
+        val clean = repoPath.replace(Regex("^/+"), "")
+        val branch = settings.githubBranch.ifBlank { "main" }
+        val encodedBranch = URLEncoder.encode(branch, "UTF-8")
+        val baseUrl = "$GH_API_BASE/repos/${settings.githubOwner}/${settings.githubRepo}/contents/$clean"
+
+        var sha: String? = null
+        val checkReq = Request.Builder()
+            .url("$baseUrl?ref=$encodedBranch&_t=${System.currentTimeMillis()}")
+            .addHeader("Authorization", "Bearer ${settings.githubPat}")
+            .addHeader("Accept", "application/vnd.github+json")
+            .addHeader("X-GitHub-Api-Version", "2022-11-28")
+            .get()
+            .build()
+        ghHttp.newCall(checkReq).execute().use { resp ->
+            if (resp.isSuccessful) {
+                sha = JSONObject(resp.body?.string() ?: "{}").optString("sha", "").ifBlank { null }
+            }
+        }
+
+        val b64 = Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val bodyObj = JSONObject()
+            .put("message", commitMessage)
+            .put("content", b64)
+            .put("branch", branch)
+        if (sha != null) {
+            bodyObj.put("sha", sha)
+        }
+
+        val putReq = Request.Builder()
+            .url(baseUrl)
+            .addHeader("Authorization", "Bearer ${settings.githubPat}")
+            .addHeader("Accept", "application/vnd.github+json")
+            .addHeader("X-GitHub-Api-Version", "2022-11-28")
+            .put(bodyObj.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        ghHttp.newCall(putReq).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("寫入 $clean 失敗 (HTTP ${resp.code})")
+            }
+        }
+    }
+
+    private fun deleteVaultFile(
+        settings: NativeSettings,
+        repoPath: String,
+        commitMessage: String
+    ) {
+        val clean = repoPath.replace(Regex("^/+"), "")
+        val branch = settings.githubBranch.ifBlank { "main" }
+        val encodedBranch = URLEncoder.encode(branch, "UTF-8")
+        val baseUrl = "$GH_API_BASE/repos/${settings.githubOwner}/${settings.githubRepo}/contents/$clean"
+
+        val checkReq = Request.Builder()
+            .url("$baseUrl?ref=$encodedBranch&_t=${System.currentTimeMillis()}")
+            .addHeader("Authorization", "Bearer ${settings.githubPat}")
+            .addHeader("Accept", "application/vnd.github+json")
+            .addHeader("X-GitHub-Api-Version", "2022-11-28")
+            .get()
+            .build()
+        val sha = ghHttp.newCall(checkReq).execute().use { resp ->
+            if (resp.code == 404) return
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("查詢 $clean SHA 失敗 (HTTP ${resp.code})")
+            }
+            JSONObject(resp.body?.string() ?: "{}").optString("sha", "")
+        }
+        if (sha.isBlank()) return
+
+        val bodyObj = JSONObject()
+            .put("message", commitMessage)
+            .put("sha", sha)
+            .put("branch", branch)
+        val delReq = Request.Builder()
+            .url(baseUrl)
+            .addHeader("Authorization", "Bearer ${settings.githubPat}")
+            .addHeader("Accept", "application/vnd.github+json")
+            .addHeader("X-GitHub-Api-Version", "2022-11-28")
+            .delete(bodyObj.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        ghHttp.newCall(delReq).execute().use { resp ->
+            if (!resp.isSuccessful && resp.code != 404) {
+                throw IllegalStateException("刪除 $clean 失敗 (HTTP ${resp.code})")
+            }
+        }
     }
 
     private fun parseSettings(rawJson: String): NativeSettings {
@@ -159,6 +463,7 @@ class EdgeHarvesterService : Service() {
             geminiApiKey = obj.optString("geminiApiKey", "").trim(),
             aiProvider = obj.optString("aiProvider", "gemini").trim(),
             geminiModel = obj.optString("geminiModel", "gemini-3.8-flash").trim(),
+            geminiThinkingLevel = obj.optString("geminiThinkingLevel", "medium").trim().lowercase().ifBlank { "medium" },
             githubPat = obj.optString("githubPat", "").trim(),
             githubOwner = obj.optString("githubOwner", "").trim(),
             githubRepo = obj.optString("githubRepo", "dali-km-vault").trim(),
@@ -172,10 +477,10 @@ class EdgeHarvesterService : Service() {
             if (nm.getNotificationChannel(CHANNEL_ID) == null) {
                 val channel = NotificationChannel(
                     CHANNEL_ID,
-                    "大里智慧王背景分析",
+                    "大里智慧王背景任務",
                     NotificationManager.IMPORTANCE_LOW
                 ).apply {
-                    description = "在背景進行影片下載與 AI 結構化解析時保持執行不斷線"
+                    description = "在背景進行影片解析或筆記刪除時保持執行不斷線"
                     setShowBadge(false)
                 }
                 nm.createNotificationChannel(channel)
@@ -206,7 +511,7 @@ class EdgeHarvesterService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("大里智慧王 · 背景分析中")
+            .setContentTitle("大里智慧王 · 背景處理中")
             .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

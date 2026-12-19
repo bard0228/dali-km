@@ -8,6 +8,7 @@ export interface DaliNativeBridgeApi {
   readClipboardText?: () => string;
   openExternalUrl?: (url: string) => void;
   saveMarkdownFile?: (filename: string, content: string) => boolean;
+  deleteNoteInBackground?: (payloadJson: string) => void;
 }
 
 export interface NativeProgressEvent {
@@ -30,6 +31,7 @@ declare global {
     DaliNativeBridge?: DaliNativeBridgeApi;
     onDaliNativeProgress?: (ev: NativeProgressEvent) => void;
     onDaliNativeShared?: (payload: { url?: string; text?: string }) => void;
+    onDaliNativeDeleteResult?: (res: { noteId: string; ok: boolean; message?: string }) => void;
     handleDaliNativeBack?: () => boolean;
   }
 }
@@ -42,7 +44,7 @@ export function isNativeApkEnv(): boolean {
   }
 }
 
-export const REQUIRED_NATIVE_APK_VERSION = '2.0.18';
+export const REQUIRED_NATIVE_APK_VERSION = '2.0.19';
 
 export function getInstalledApkVersion(): string | null {
   try {

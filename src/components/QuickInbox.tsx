@@ -188,6 +188,7 @@ export const QuickInbox: React.FC<QuickInboxProps> = ({
         detail_level: item.detail_level || s.defaultDetailLevel || 'detailed',
         ai_provider: s.aiProvider || 'gemini',
         gemini_model: s.geminiModel || DEFAULT_GEMINI_MODEL,
+        gemini_thinking_level: s.geminiThinkingLevel || 'medium',
       })
     );
   };
@@ -544,6 +545,7 @@ export const QuickInbox: React.FC<QuickInboxProps> = ({
           detail_level: detailLevel,
           ai_provider: activeProvider,
           gemini_model: activeGeminiModel,
+          gemini_thinking_level: settings.geminiThinkingLevel || 'medium',
         })
       );
       return;
@@ -785,6 +787,7 @@ export const QuickInbox: React.FC<QuickInboxProps> = ({
               onClick={() => {
                 setSourceType(opt.id);
                 setFiles([]);
+                if (fileInputRef.current) fileInputRef.current.value = '';
                 setResult(null);
               }}
               className={`py-2 px-2 text-xs border transition-colors ${

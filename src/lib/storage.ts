@@ -1,3 +1,9 @@
+import {
+  clampThinkingTier,
+  DEFAULT_THINKING_TIER,
+  normalizeThinkingTier,
+} from './geminiThinking';
+
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
 
 export function normalizeGeminiModelId(raw: string): string {
@@ -32,6 +38,10 @@ export interface ByokSettings {
   geminiApiKey: string;
   aiProvider: AiProvider;
   geminiModel: string;
+  /** Effective clamped thinkingLevel sent to Gemini API */
+  geminiThinkingLevel: string;
+  /** User's last explicitly chosen desired thinking tier (preserved across model switches) */
+  geminiDesiredThinkingLevel: string;
   defaultDetailLevel: 'detailed' | 'concise';
   githubPat: string;
   githubOwner: string;
@@ -46,6 +56,8 @@ export const DEFAULT_SETTINGS: ByokSettings = {
   geminiApiKey: '',
   aiProvider: 'gemini',
   geminiModel: DEFAULT_GEMINI_MODEL,
+  geminiThinkingLevel: DEFAULT_THINKING_TIER,
+  geminiDesiredThinkingLevel: DEFAULT_THINKING_TIER,
   defaultDetailLevel: 'detailed',
   githubPat: '',
   githubOwner: '',
@@ -58,12 +70,18 @@ export function loadSettings(): ByokSettings {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
     const parsed = JSON.parse(raw) as Partial<ByokSettings>;
-    const normalizedModel = normalizeGeminiModelId(String(parsed.geminiModel ?? ''));
+    const normalizedModel = normalizeGeminiModelId(String(parsed.geminiModel ?? '')) || DEFAULT_GEMINI_MODEL;
+    const rawDesired = normalizeThinkingTier(
+      String(parsed.geminiDesiredThinkingLevel ?? parsed.geminiThinkingLevel ?? DEFAULT_THINKING_TIER)
+    ) || DEFAULT_THINKING_TIER;
+    const clamp = clampThinkingTier(normalizedModel, rawDesired);
     return {
       openrouterApiKey: String(parsed.openrouterApiKey ?? '').trim(),
       geminiApiKey: String(parsed.geminiApiKey ?? '').trim(),
       aiProvider: parsed.aiProvider === 'openrouter' ? 'openrouter' : 'gemini',
-      geminiModel: normalizedModel || DEFAULT_GEMINI_MODEL,
+      geminiModel: normalizedModel,
+      geminiThinkingLevel: clamp.effectiveTier,
+      geminiDesiredThinkingLevel: clamp.desiredTier,
       defaultDetailLevel: parsed.defaultDetailLevel === 'concise' ? 'concise' : 'detailed',
       githubPat: String(parsed.githubPat ?? '').trim(),
       githubOwner: String(parsed.githubOwner ?? '').trim(),
@@ -76,12 +94,18 @@ export function loadSettings(): ByokSettings {
 }
 
 export function saveSettings(settings: ByokSettings): void {
-  const normalizedModel = normalizeGeminiModelId(settings.geminiModel);
+  const normalizedModel = normalizeGeminiModelId(settings.geminiModel) || DEFAULT_GEMINI_MODEL;
+  const rawDesired = normalizeThinkingTier(
+    settings.geminiDesiredThinkingLevel || settings.geminiThinkingLevel || DEFAULT_THINKING_TIER
+  ) || DEFAULT_THINKING_TIER;
+  const clamp = clampThinkingTier(normalizedModel, rawDesired);
   const clean: ByokSettings = {
     ...settings,
     openrouterApiKey: settings.openrouterApiKey.trim(),
     geminiApiKey: settings.geminiApiKey.trim(),
-    geminiModel: normalizedModel || DEFAULT_GEMINI_MODEL,
+    geminiModel: normalizedModel,
+    geminiThinkingLevel: clamp.effectiveTier,
+    geminiDesiredThinkingLevel: clamp.desiredTier,
     githubPat: settings.githubPat.trim(),
     githubOwner: settings.githubOwner.trim(),
     githubRepo: (settings.githubRepo || 'dali-km-vault').trim(),

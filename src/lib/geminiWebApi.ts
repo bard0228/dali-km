@@ -1,3 +1,4 @@
+import { clampThinkingTier, DEFAULT_THINKING_TIER } from './geminiThinking';
 import type { StructuredFactCheckItem, StructuredKeyPoint } from './kbTypes';
 import { DEFAULT_GEMINI_MODEL, normalizeGeminiModelId, validateGeminiModelId } from './storage';
 
@@ -6,13 +7,15 @@ const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 export interface GeminiConnectionTestResult {
   ok: boolean;
   modelId: string;
+  thinkingLevel?: string;
   latencyMs: number;
   message: string;
 }
 
 export async function testGeminiConnection(
   apiKey: string,
-  rawModelId: string
+  rawModelId: string,
+  rawThinkingLevel?: string
 ): Promise<GeminiConnectionTestResult> {
   const key = apiKey.trim();
   if (!key) {
@@ -35,6 +38,8 @@ export async function testGeminiConnection(
   }
 
   const modelId = validation.modelId;
+  const clamp = clampThinkingTier(modelId, rawThinkingLevel || DEFAULT_THINKING_TIER);
+  const thinkingLevel = clamp.effectiveTier;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 15_000);
   const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -50,7 +55,11 @@ export async function testGeminiConnection(
         },
         body: JSON.stringify({
           contents: [{ parts: [{ text: 'ping' }] }],
-          generationConfig: { maxOutputTokens: 4, temperature: 0 },
+          generationConfig: {
+            maxOutputTokens: 64,
+            temperature: 0,
+            thinkingConfig: { thinkingLevel },
+          },
         }),
         signal: controller.signal,
       }
@@ -65,8 +74,9 @@ export async function testGeminiConnection(
       return {
         ok: true,
         modelId,
+        thinkingLevel,
         latencyMs,
-        message: `Gemini 連線成功！模型：${modelId}（回應延遲 ${latencyMs} ms）`,
+        message: `Gemini 連線成功！模型：${modelId}（思考檔位：${thinkingLevel}，回應延遲 ${latencyMs} ms）`,
       };
     }
 
@@ -150,7 +160,8 @@ export async function factCheckNoteWithGemini(
   apiKey: string,
   model: string,
   title: string,
-  keyPoints: StructuredKeyPoint[]
+  keyPoints: StructuredKeyPoint[],
+  rawThinkingLevel?: string
 ): Promise<FactCheckResult> {
   const key = apiKey.trim();
   if (!key) {
@@ -180,6 +191,7 @@ export async function factCheckNoteWithGemini(
   ].join('\n');
 
   const targetModel = normalizeGeminiModelId(model) || DEFAULT_GEMINI_MODEL;
+  const clamp = clampThinkingTier(targetModel, rawThinkingLevel || DEFAULT_THINKING_TIER);
   const res = await fetch(`${GEMINI_API_BASE}/models/${encodeURIComponent(targetModel)}:generateContent`, {
     method: 'POST',
     headers: {
@@ -189,7 +201,10 @@ export async function factCheckNoteWithGemini(
     body: JSON.stringify({
       contents: [{ parts: [{ text: prompt }] }],
       tools: [{ google_search: {} }],
-      generationConfig: { temperature: 0.2 },
+      generationConfig: {
+        temperature: 0.2,
+        thinkingConfig: { thinkingLevel: clamp.effectiveTier },
+      },
     }),
   });
 

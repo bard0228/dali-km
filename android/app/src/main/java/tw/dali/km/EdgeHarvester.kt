@@ -32,6 +32,7 @@ data class NativeSettings(
     val geminiApiKey: String,
     val aiProvider: String,
     val geminiModel: String,
+    val geminiThinkingLevel: String = "medium",
     val githubPat: String,
     val githubOwner: String,
     val githubRepo: String,
@@ -41,6 +42,13 @@ data class NativeSettings(
 object EdgeHarvester {
     private const val OPENROUTER_MODEL = "openrouter/free"
     private const val DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+    private const val DEFAULT_THINKING_TIER = "medium"
+    private val THINKING_TIERS = listOf("minimal", "low", "medium", "high", "xhigh")
+    private val MODEL_THINKING_SUPPORT = linkedMapOf(
+        "gemini-helium" to listOf("minimal", "low", "medium", "high", "xhigh"),
+        "gemini-3.8-flash" to listOf("low", "medium", "high"),
+        "gemini-4-hydrogen" to listOf("low", "medium", "high")
+    )
     private const val CHROME_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -51,10 +59,46 @@ object EdgeHarvester {
         .build()
 
     @Volatile
+    private var activeThinkingLevel: String = DEFAULT_THINKING_TIER
+
+    @Volatile
     private var ytdlReady = false
 
     @Volatile
     private var ytdlUpdated = false
+
+    internal fun clampThinkingTier(rawModel: String, rawTier: String): String {
+        val model = rawModel.trim().replace(Regex("^models/", RegexOption.IGNORE_CASE), "").lowercase()
+        val desired = rawTier.trim().lowercase().ifBlank { DEFAULT_THINKING_TIER }
+        val supported = MODEL_THINKING_SUPPORT.entries
+            .sortedByDescending { it.key.length }
+            .firstOrNull { model == it.key || model.startsWith(it.key) }
+            ?.value ?: return desired
+        if (desired in supported) return desired
+        val desiredIdx = THINKING_TIERS.indexOf(desired)
+        if (desiredIdx < 0) return desired
+        var best = supported.first()
+        var bestIdx = THINKING_TIERS.indexOf(best)
+        var bestDist = kotlin.math.abs(bestIdx - desiredIdx)
+        for (cand in supported.drop(1)) {
+            val candIdx = THINKING_TIERS.indexOf(cand)
+            val dist = kotlin.math.abs(candIdx - desiredIdx)
+            if (dist < bestDist || (dist == bestDist && candIdx < bestIdx)) {
+                best = cand
+                bestIdx = candIdx
+                bestDist = dist
+            }
+        }
+        return best
+    }
+
+    private fun buildGenerationConfig(model: String): JSONObject {
+        val effectiveTier = clampThinkingTier(model, activeThinkingLevel)
+        return JSONObject()
+            .put("temperature", 0.2)
+            .put("responseMimeType", "application/json")
+            .put("thinkingConfig", JSONObject().put("thinkingLevel", effectiveTier))
+    }
 
     @Synchronized
     fun ensureInitialized(context: Context) {
@@ -122,6 +166,14 @@ object EdgeHarvester {
         val geminiModel = payload.optString("gemini_model", settings.geminiModel)
             .ifBlank { settings.geminiModel }
             .ifBlank { DEFAULT_GEMINI_MODEL }
+        val geminiThinkingLevel = clampThinkingTier(
+            geminiModel,
+            payload.optString("gemini_thinking_level", settings.geminiThinkingLevel)
+                .trim()
+                .lowercase()
+                .ifBlank { settings.geminiThinkingLevel.ifBlank { "medium" } }
+        )
+        activeThinkingLevel = geminiThinkingLevel
 
         if (aiProvider == "openrouter") {
             if (openrouterKey.isBlank()) {
@@ -1223,9 +1275,7 @@ object EdgeHarvester {
             )
         ).put(
             "generationConfig",
-            JSONObject()
-                .put("temperature", 0.2)
-                .put("responseMimeType", "application/json")
+            buildGenerationConfig(model)
         )
 
         val req = Request.Builder()
@@ -1446,9 +1496,7 @@ object EdgeHarvester {
             )
         ).put(
             "generationConfig",
-            JSONObject()
-                .put("temperature", 0.2)
-                .put("responseMimeType", "application/json")
+            buildGenerationConfig(model)
         )
 
         val req = Request.Builder()
@@ -1543,9 +1591,7 @@ object EdgeHarvester {
             )
         ).put(
             "generationConfig",
-            JSONObject()
-                .put("temperature", 0.2)
-                .put("responseMimeType", "application/json")
+            buildGenerationConfig(model)
         )
 
         val req = Request.Builder()

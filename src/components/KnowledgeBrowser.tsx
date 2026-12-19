@@ -554,30 +554,69 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
 
   const handleConfirmDelete = async () => {
     if (!deleteTarget || deleting) return;
+    const target = deleteTarget;
+    const prevIndexSnapshot = indexData;
+
+    // 1. Immediately close modal & optimistically remove from UI list
+    setDeleteTarget(null);
+    setIndexData((prev) => {
+      if (!prev) return prev;
+      const nextNotes = prev.notes.filter((n) => n.id !== target.id);
+      return { ...prev, total: nextNotes.length, notes: nextNotes };
+    });
+    if (activeNote?.id === target.id) {
+      setViewAnimDir('left');
+      setActiveNote(null);
+    }
+
+    // 2. Prefer Android native foreground service so deletion completes even when switching apps
+    const nativeDelete =
+      isNativeApkEnv() && window.DaliNativeBridge?.deleteNoteInBackground;
+    if (nativeDelete) {
+      try {
+        window.DaliNativeBridge?.syncSettings?.(JSON.stringify(settings));
+        window.onDaliNativeDeleteResult = (res) => {
+          if (res.ok) {
+            showToast('背景刪除完成，已同步移除筆記與圖片');
+          } else {
+            setError(res.message || '背景刪除失敗，已重新整理清單');
+            void fetchIndex();
+          }
+        };
+        window.DaliNativeBridge?.deleteNoteInBackground?.(
+          JSON.stringify({
+            note_path: target.path,
+            note_id: target.id,
+            title: target.title,
+            raw_assets: target.raw_assets || [],
+            source_url: target.source_url || '',
+          })
+        );
+        showToast('已在背景執行刪除，切換 App 也會自動完成');
+        return;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '啟動背景刪除失敗');
+        if (prevIndexSnapshot) setIndexData(prevIndexSnapshot);
+        return;
+      }
+    }
+
+    // 3. Web/PWA fallback: run asynchronously without blocking the modal
     setDeleting(true);
+    showToast('正在背景刪除分析紀錄...');
     try {
       await deleteVaultNoteAndAssets(
         settings,
-        deleteTarget.path,
-        deleteTarget.id,
-        deleteTarget.raw_assets,
-        indexData,
-        deleteTarget.source_url
+        target.path,
+        target.id,
+        target.raw_assets,
+        prevIndexSnapshot,
+        target.source_url
       );
-      setIndexData((prev) => {
-        if (!prev) return prev;
-        const nextNotes = prev.notes.filter((n) => n.id !== deleteTarget.id);
-        return { ...prev, total: nextNotes.length, notes: nextNotes };
-      });
-      if (activeNote?.id === deleteTarget.id) {
-        setViewAnimDir('left');
-        setActiveNote(null);
-      }
-      setDeleteTarget(null);
       showToast('已刪除分析紀錄與關聯圖片');
     } catch (err) {
       setError(err instanceof Error ? err.message : '刪除筆記失敗');
-      setDeleteTarget(null);
+      if (prevIndexSnapshot) setIndexData(prevIndexSnapshot);
     } finally {
       setDeleting(false);
     }
@@ -601,7 +640,8 @@ export const KnowledgeBrowser: React.FC<KnowledgeBrowserProps> = ({
         settings.geminiApiKey,
         settings.geminiModel || DEFAULT_GEMINI_MODEL,
         activeNote.title,
-        kps
+        kps,
+        settings.geminiThinkingLevel
       );
       const updatedMd = injectFactCheckIntoNoteMarkdown(noteRawMd, fcResult);
       await putVaultFile(

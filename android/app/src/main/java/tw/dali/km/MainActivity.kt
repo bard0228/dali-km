@@ -2,6 +2,7 @@ package tw.dali.km
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
@@ -16,6 +17,8 @@ import android.os.Message
 import android.provider.MediaStore
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -23,6 +26,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -36,6 +40,29 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var pendingSharedJson: String? = null
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = filePathCallback
+        filePathCallback = null
+        if (callback == null) return@registerForActivityResult
+
+        val uris = mutableListOf<Uri>()
+        if (result.resultCode == Activity.RESULT_OK) {
+            val data = result.data
+            val clipData = data?.clipData
+            if (clipData != null && clipData.itemCount > 0) {
+                for (i in 0 until clipData.itemCount) {
+                    clipData.getItemAt(i).uri?.let { uris.add(it) }
+                }
+            } else {
+                data?.data?.let { uris.add(it) }
+            }
+        }
+        callback.onReceiveValue(if (uris.isNotEmpty()) uris.toTypedArray() else null)
+    }
 
     companion object {
         private const val PWA_URL = "https://bard0228.github.io/dali-km/"
@@ -62,6 +89,33 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             Toast.makeText(this, "無法開啟外部連結：${e.message ?: "找不到瀏覽器"}", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private fun resolveAcceptMimeTypes(acceptTypes: Array<String>?): Array<String> {
+        if (acceptTypes.isNullOrEmpty()) return arrayOf("*/*")
+        val resolved = linkedSetOf<String>()
+        val mimeMap = MimeTypeMap.getSingleton()
+        for (raw in acceptTypes) {
+            for (part in raw.split(",")) {
+                val token = part.trim().lowercase()
+                if (token.isEmpty()) continue
+                when {
+                    token == "*/*" -> return arrayOf("*/*")
+                    token.contains("/") -> resolved.add(token)
+                    token.startsWith(".") -> {
+                        val ext = token.removePrefix(".")
+                        val mapped = mimeMap.getMimeTypeFromExtension(ext)
+                        when {
+                            !mapped.isNullOrBlank() -> resolved.add(mapped)
+                            ext == "epub" -> resolved.add("application/epub+zip")
+                            ext == "md" -> resolved.add("text/markdown")
+                            else -> return arrayOf("*/*")
+                        }
+                    }
+                }
+            }
+        }
+        return if (resolved.isEmpty()) arrayOf("*/*") else resolved.toTypedArray()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -102,6 +156,45 @@ class MainActivity : AppCompatActivity() {
             settings.allowFileAccess = true
             settings.setSupportMultipleWindows(true)
             webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(
+                    view: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    this@MainActivity.filePathCallback?.onReceiveValue(null)
+                    this@MainActivity.filePathCallback = filePathCallback
+
+                    return try {
+                        val mimeTypes = resolveAcceptMimeTypes(fileChooserParams?.acceptTypes)
+                        val allowMultiple =
+                            fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+
+                        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            if (mimeTypes.size == 1) {
+                                type = mimeTypes[0]
+                            } else {
+                                type = "*/*"
+                                putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
+                            }
+                            if (allowMultiple) {
+                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                            }
+                        }
+                        fileChooserLauncher.launch(Intent.createChooser(intent, "選擇檔案"))
+                        true
+                    } catch (e: Exception) {
+                        this@MainActivity.filePathCallback?.onReceiveValue(null)
+                        this@MainActivity.filePathCallback = null
+                        Toast.makeText(
+                            this@MainActivity,
+                            "無法開啟檔案選擇器：${e.message ?: "未知錯誤"}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        false
+                    }
+                }
+
                 override fun onCreateWindow(
                     view: WebView?,
                     isDialog: Boolean,
@@ -197,6 +290,9 @@ class MainActivity : AppCompatActivity() {
         EdgeHarvesterService.setProgressListener { stage, message ->
             emitProgress(stage, message)
         }
+        EdgeHarvesterService.setDeleteResultListener { noteId, ok, message ->
+            emitDeleteResult(noteId, ok, message)
+        }
 
         webView.loadUrl(PWA_URL)
     }
@@ -205,6 +301,9 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         EdgeHarvesterService.setProgressListener { stage, message ->
             emitProgress(stage, message)
+        }
+        EdgeHarvesterService.setDeleteResultListener { noteId, ok, message ->
+            emitDeleteResult(noteId, ok, message)
         }
     }
 
@@ -237,6 +336,7 @@ class MainActivity : AppCompatActivity() {
             geminiApiKey = (sp.getString("geminiApiKey", "") ?: "").trim(),
             aiProvider = (sp.getString("aiProvider", "gemini") ?: "gemini").trim(),
             geminiModel = (sp.getString("geminiModel", "gemini-3.8-flash") ?: "gemini-3.8-flash").trim(),
+            geminiThinkingLevel = (sp.getString("geminiThinkingLevel", "medium") ?: "medium").trim().lowercase(),
             githubPat = (sp.getString("githubPat", "") ?: "").trim(),
             githubOwner = (sp.getString("githubOwner", "") ?: "").trim(),
             githubRepo = (sp.getString("githubRepo", "dali-km-vault") ?: "dali-km-vault").trim(),
@@ -257,12 +357,41 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun emitDeleteResult(noteId: String, ok: Boolean, message: String) {
+        val resJson = JSONObject()
+            .put("noteId", noteId)
+            .put("ok", ok)
+            .put("message", message)
+            .toString()
+        runOnUiThread {
+            webView.evaluateJavascript(
+                "window.onDaliNativeDeleteResult && window.onDaliNativeDeleteResult($resJson);",
+                null
+            )
+        }
+    }
+
+    private fun buildSettingsJsonString(): String {
+        val settings = loadNativeSettings()
+        return JSONObject()
+            .put("openrouterApiKey", settings.openrouterApiKey)
+            .put("geminiApiKey", settings.geminiApiKey)
+            .put("aiProvider", settings.aiProvider)
+            .put("geminiModel", settings.geminiModel)
+            .put("geminiThinkingLevel", settings.geminiThinkingLevel)
+            .put("githubPat", settings.githubPat)
+            .put("githubOwner", settings.githubOwner)
+            .put("githubRepo", settings.githubRepo)
+            .put("githubBranch", settings.githubBranch)
+            .toString()
+    }
+
     inner class DaliBridge {
         @JavascriptInterface
         fun isNativeApp(): Boolean = true
 
         @JavascriptInterface
-        fun getAppVersion(): String = "2.0.18"
+        fun getAppVersion(): String = "2.0.19"
 
         @JavascriptInterface
         fun saveMarkdownFile(filename: String, content: String): Boolean {
@@ -327,6 +456,7 @@ class MainActivity : AppCompatActivity() {
                     .putString("geminiApiKey", obj.optString("geminiApiKey", "").trim())
                     .putString("aiProvider", obj.optString("aiProvider", "gemini").trim())
                     .putString("geminiModel", obj.optString("geminiModel", "gemini-3.8-flash").trim())
+                    .putString("geminiThinkingLevel", obj.optString("geminiThinkingLevel", "medium").trim().lowercase())
                     .putString("githubPat", obj.optString("githubPat", "").trim())
                     .putString("githubOwner", obj.optString("githubOwner", "").trim())
                     .putString("githubRepo", obj.optString("githubRepo", "dali-km-vault").trim())
@@ -353,29 +483,30 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun processUrlInEdgeHarvester(payloadJson: String) {
-            val settings = loadNativeSettings()
-            val settingsJson = JSONObject()
-                .put("openrouterApiKey", settings.openrouterApiKey)
-                .put("geminiApiKey", settings.geminiApiKey)
-                .put("aiProvider", settings.aiProvider)
-                .put("geminiModel", settings.geminiModel)
-                .put("githubPat", settings.githubPat)
-                .put("githubOwner", settings.githubOwner)
-                .put("githubRepo", settings.githubRepo)
-                .put("githubBranch", settings.githubBranch)
-                .toString()
-
             val svcIntent = Intent(this@MainActivity, EdgeHarvesterService::class.java).apply {
                 action = EdgeHarvesterService.ACTION_START
                 putExtra(EdgeHarvesterService.EXTRA_PAYLOAD_JSON, payloadJson)
-                putExtra(EdgeHarvesterService.EXTRA_SETTINGS_JSON, settingsJson)
+                putExtra(EdgeHarvesterService.EXTRA_SETTINGS_JSON, buildSettingsJsonString())
+            }
+            ContextCompat.startForegroundService(this@MainActivity, svcIntent)
+        }
+
+        @JavascriptInterface
+        fun deleteNoteInBackground(payloadJson: String) {
+            val svcIntent = Intent(this@MainActivity, EdgeHarvesterService::class.java).apply {
+                action = EdgeHarvesterService.ACTION_DELETE_NOTE
+                putExtra(EdgeHarvesterService.EXTRA_DELETE_PAYLOAD_JSON, payloadJson)
+                putExtra(EdgeHarvesterService.EXTRA_SETTINGS_JSON, buildSettingsJsonString())
             }
             ContextCompat.startForegroundService(this@MainActivity, svcIntent)
         }
     }
 
     override fun onDestroy() {
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = null
         EdgeHarvesterService.setProgressListener(null)
+        EdgeHarvesterService.setDeleteResultListener(null)
         super.onDestroy()
     }
 }
