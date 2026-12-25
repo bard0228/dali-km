@@ -391,7 +391,7 @@ class MainActivity : AppCompatActivity() {
         fun isNativeApp(): Boolean = true
 
         @JavascriptInterface
-        fun getAppVersion(): String = "2.0.20"
+        fun getAppVersion(): String = "2.0.21"
 
         @JavascriptInterface
         fun saveMarkdownFile(filename: String, content: String): Boolean {
