@@ -592,6 +592,22 @@ object EdgeHarvester {
                 kf.remove("_local_path")
             }
 
+            val rawTranscriptArr = structured.optJSONArray("transcript")
+            if (rawTranscriptArr != null && needsZhTwTranslation(rawTranscriptArr)) {
+                checkCancelled(cancelled)
+                onProgress("gemini", "偵測到英文逐字稿，正在自動翻譯為繁體中文...")
+                val translatedArr = translateTranscriptEntries(
+                    entries = rawTranscriptArr,
+                    aiProvider = aiProvider,
+                    geminiKey = geminiKey,
+                    geminiModel = geminiModel,
+                    openrouterKey = openrouterKey,
+                    processId = processId,
+                    cancelled = cancelled
+                )
+                structured.put("transcript", translatedArr)
+            }
+
             val totalTokens = structured.optInt("_total_tokens", 0)
             val tokenEstimated = structured.optBoolean("_token_estimated", totalTokens == 0)
             structured.remove("_total_tokens")
@@ -1370,6 +1386,188 @@ object EdgeHarvester {
         return JSONObject(slice)
     }
 
+    private fun needsZhTwTranslation(entries: JSONArray): Boolean {
+        if (entries.length() == 0) return false
+        val sb = StringBuilder()
+        for (i in 0 until entries.length()) {
+            val row = entries.optJSONObject(i) ?: continue
+            sb.append(' ').append(row.optString("x", ""))
+        }
+        val cleaned = sb.toString()
+            .replace(Regex("""https?://\S+"""), " ")
+            .replace(Regex("""```[\s\S]*?```"""), " ")
+        var cjkCount = 0
+        var latinCount = 0
+        for (ch in cleaned) {
+            when {
+                ch in '\u4E00'..'\u9FFF' -> cjkCount++
+                ch in 'A'..'Z' || ch in 'a'..'z' -> latinCount++
+            }
+        }
+        val total = cjkCount + latinCount
+        if (latinCount < 80 || total == 0) return false
+        return latinCount > cjkCount * 2 && (cjkCount.toDouble() / total.toDouble()) < 0.15
+    }
+
+    private fun translateTranscriptEntries(
+        entries: JSONArray,
+        aiProvider: String,
+        geminiKey: String,
+        geminiModel: String,
+        openrouterKey: String,
+        processId: String,
+        cancelled: AtomicBoolean,
+        batchSize: Int = 40
+    ): JSONArray {
+        val result = JSONArray()
+        val total = entries.length()
+        var start = 0
+        while (start < total) {
+            checkCancelled(cancelled)
+            val end = minOf(start + batchSize, total)
+            val batchInput = JSONArray()
+            for (idx in start until end) {
+                val item = entries.optJSONObject(idx) ?: continue
+                batchInput.put(
+                    JSONObject()
+                        .put("i", idx - start)
+                        .put("x", item.optString("x", ""))
+                )
+            }
+            val prompt = """
+                你是專業的繁體中文（台灣用語）字幕翻譯員。
+                請將以下 JSON 陣列中每一筆的英文或外語逐字稿 `x` 翻譯為自然流暢的繁體中文（台灣用語），
+                保留品牌、產品與技術專有名詞（如 Antigravity、Gemini、Claude、MCP、GitHub 等）原英文，並修正明顯語音辨識錯字。
+                嚴格輸出單一 JSON 物件，不要有多餘文字，保留相同數量與索引 `i`：
+                {"translations": [{"i": 0, "x": "繁體中文翻譯"}]}
+
+                輸入：
+                $batchInput
+            """.trimIndent()
+
+            val translatedMap = try {
+                val parsed = if (aiProvider == "openrouter" && openrouterKey.isNotBlank()) {
+                    translateTranscriptBatchWithOpenRouter(prompt, openrouterKey, processId)
+                } else if (geminiKey.isNotBlank()) {
+                    translateTranscriptBatchWithGemini(prompt, geminiKey, geminiModel, processId)
+                } else if (openrouterKey.isNotBlank()) {
+                    translateTranscriptBatchWithOpenRouter(prompt, openrouterKey, processId)
+                } else {
+                    null
+                }
+                val map = HashMap<Int, String>()
+                val arr = parsed?.optJSONArray("translations")
+                if (arr != null) {
+                    for (j in 0 until arr.length()) {
+                        val row = arr.optJSONObject(j) ?: continue
+                        val idxKey = row.optInt("i", -1)
+                        val tx = row.optString("x", "").trim()
+                        if (idxKey >= 0 && tx.isNotEmpty()) {
+                            map[idxKey] = tx
+                        }
+                    }
+                }
+                map
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                emptyMap<Int, String>()
+            }
+
+            for (idx in start until end) {
+                val item = entries.optJSONObject(idx) ?: continue
+                val origX = item.optString("x", "")
+                result.put(
+                    JSONObject()
+                        .put("t", item.optString("t", ""))
+                        .put("s", item.optString("s", ""))
+                        .put("x", translatedMap[idx - start] ?: origX)
+                )
+            }
+            start = end
+        }
+        return result
+    }
+
+    private fun translateTranscriptBatchWithGemini(
+        prompt: String,
+        apiKey: String,
+        model: String,
+        processId: String
+    ): JSONObject {
+        val key = apiKey.trim()
+        val body = JSONObject().put(
+            "contents",
+            JSONArray().put(
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", prompt))
+                )
+            )
+        ).put(
+            "generationConfig",
+            buildGenerationConfig(model)
+        )
+        val req = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+            .addHeader("x-goog-api-key", key)
+            .tag(processId)
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Gemini 逐字稿翻譯失敗 HTTP ${resp.code}")
+            }
+            val text = JSONObject(raw)
+                .getJSONArray("candidates")
+                .getJSONObject(0)
+                .getJSONObject("content")
+                .getJSONArray("parts")
+                .getJSONObject(0)
+                .getString("text")
+            return parseJsonLenient(text)
+        }
+    }
+
+    private fun translateTranscriptBatchWithOpenRouter(
+        prompt: String,
+        apiKey: String,
+        processId: String
+    ): JSONObject {
+        val body = JSONObject()
+            .put("model", OPENROUTER_MODEL)
+            .put("temperature", 0.2)
+            .put(
+                "messages",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("content", prompt)
+                )
+            )
+        val req = Request.Builder()
+            .url("https://openrouter.ai/api/v1/chat/completions")
+            .addHeader("Authorization", "Bearer ${apiKey.trim()}")
+            .addHeader("HTTP-Referer", "https://bard0228.github.io/dali-km/")
+            .addHeader("X-Title", "Dali KM Edge Harvester")
+            .tag(processId)
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("OpenRouter 逐字稿翻譯失敗 HTTP ${resp.code}")
+            }
+            val content = JSONObject(raw)
+                .getJSONArray("choices")
+                .getJSONObject(0)
+                .getJSONObject("message")
+                .getString("content")
+            return parseJsonLenient(content)
+        }
+    }
+
     private fun uploadToGeminiFileApi(
         file: File,
         apiKey: String,
@@ -1474,9 +1672,9 @@ object EdgeHarvester {
                 {"section": "段落名稱", "point": "精煉重點", "detail": "1~3句補充說明", "timestamp": "MM:SS"}
               ],
               "key_info": [{"label": "關鍵數據/工具/人名", "value": "內容"}],
-              "transcript": [{"t": "MM:SS", "s": "", "x": "完整逐字稿段落（依時間分段，勿只寫摘要片段）"}]
+              "transcript": [{"t": "MM:SS", "s": "", "x": "完整繁體中文逐字稿段落（若原語音為英文或其他外語，請自動翻譯為自然流暢的繁體中文台灣用語，技術專有名詞可保留英文）"}]
             }
-            要求：key_points 請列出 $countHint 並附正確 timestamp（MM:SS）；transcript 請依影片時間軸（約每 15~30 秒一段）盡可能完整記錄講者逐字內容。
+            要求：key_points 請列出 $countHint 並附正確 timestamp（MM:SS）；transcript 請依影片時間軸（約每 15~30 秒一段）盡可能完整記錄講者內容並一律以繁體中文（台灣用語）輸出。
         """.trimIndent()
 
         val body = JSONObject().put(
@@ -1569,9 +1767,9 @@ object EdgeHarvester {
               ],
               "key_info": [{"label": "關鍵數據/工具/人名", "value": "內容"}],
               "reference_links": [{"title": "重要參考連結名稱", "url": "https://..."}],
-              "transcript": [{"t": "MM:SS", "s": "", "x": "完整逐字稿段落（依時間分段）"}]
+              "transcript": [{"t": "MM:SS", "s": "", "x": "完整繁體中文逐字稿段落（若原影片為英文或其他外語，請自動翻譯為自然流暢的繁體中文台灣用語，技術專有名詞可保留英文）"}]
             }
-            要求：key_points 請列出 $countHint 並附正確 timestamp（MM:SS）；transcript 請依影片時間軸盡可能完整記錄講者內容。
+            要求：key_points 請列出 $countHint 並附正確 timestamp（MM:SS）；transcript 請依影片時間軸盡可能完整記錄講者內容並一律以繁體中文（台灣用語）輸出。
         """.trimIndent()
 
         val body = JSONObject().put(
