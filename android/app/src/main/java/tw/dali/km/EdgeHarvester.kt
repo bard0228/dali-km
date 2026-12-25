@@ -61,11 +61,28 @@ object EdgeHarvester {
     @Volatile
     private var activeThinkingLevel: String = DEFAULT_THINKING_TIER
 
+    private val YT_CLIENT_STRATEGIES: List<String?> = listOf(
+        null,
+        "youtube:player_client=android_vr,tv_simply,web",
+        "youtube:player_client=tv,ios,android"
+    )
+
+    @Volatile
+    private var appContext: Context? = null
+
     @Volatile
     private var ytdlReady = false
 
     @Volatile
     private var ytdlUpdated = false
+
+    @Volatile
+    private var ytdlForceUpdated = false
+
+    private fun isYoutubeUrl(url: String): Boolean {
+        val low = url.lowercase(Locale.US)
+        return low.contains("youtube.com/") || low.contains("youtu.be/")
+    }
 
     internal fun clampThinkingTier(rawModel: String, rawTier: String): String {
         val model = rawModel.trim().replace(Regex("^models/", RegexOption.IGNORE_CASE), "").lowercase()
@@ -102,21 +119,43 @@ object EdgeHarvester {
 
     @Synchronized
     fun ensureInitialized(context: Context) {
+        val ctx = context.applicationContext
+        appContext = ctx
         if (!ytdlReady) {
-            YoutubeDL.getInstance().init(context.applicationContext)
-            FFmpeg.getInstance().init(context.applicationContext)
+            YoutubeDL.getInstance().init(ctx)
+            FFmpeg.getInstance().init(ctx)
             ytdlReady = true
         }
         if (!ytdlUpdated) {
             ytdlUpdated = true
             try {
                 YoutubeDL.getInstance().updateYoutubeDL(
-                    context.applicationContext,
-                    YoutubeDL.UpdateChannel._STABLE
+                    ctx,
+                    YoutubeDL.UpdateChannel._NIGHTLY
                 )
             } catch (_: Exception) {
-                // Ignore update failures (e.g. offline or rate limit) and continue
+                try {
+                    YoutubeDL.getInstance().updateYoutubeDL(
+                        ctx,
+                        YoutubeDL.UpdateChannel._STABLE
+                    )
+                } catch (_: Exception) {
+                    // Ignore update failures (e.g. offline or rate limit) and continue
+                }
             }
+        }
+    }
+
+    @Synchronized
+    private fun tryForceUpdateYtDlpNightly(): Boolean {
+        if (ytdlForceUpdated) return false
+        val ctx = appContext ?: return false
+        ytdlForceUpdated = true
+        return try {
+            YoutubeDL.getInstance().updateYoutubeDL(ctx, YoutubeDL.UpdateChannel._NIGHTLY)
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -1175,38 +1214,98 @@ object EdgeHarvester {
             .replace("\n", " ")
 
     private fun downloadVideoWithYtDlp(url: String, outDir: File, processId: String): File? {
-        val req = YoutubeDLRequest(url).apply {
-            addOption("--no-playlist")
-            addOption("--no-cache-dir")
-            addOption("--retries", "3")
-            addOption("--socket-timeout", "20")
-            addOption("--extractor-args", "youtube:player_client=tv,ios,android")
-            addOption("-f", "best[ext=mp4][height<=480]/best[height<=480]/best")
-            addOption("--max-filesize", "45M")
-            addOption("-o", File(outDir, "media.%(ext)s").absolutePath)
+        val strategies = if (isYoutubeUrl(url)) YT_CLIENT_STRATEGIES else listOf(null)
+        var lastError: Exception? = null
+
+        fun runOnce(clientArg: String?): File? {
+            val req = YoutubeDLRequest(url).apply {
+                addOption("--no-playlist")
+                addOption("--no-cache-dir")
+                addOption("--retries", "3")
+                addOption("--socket-timeout", "20")
+                if (!clientArg.isNullOrBlank()) {
+                    addOption("--extractor-args", clientArg)
+                }
+                addOption("-f", "best[ext=mp4][height<=480]/best[height<=480]/best")
+                addOption("--max-filesize", "45M")
+                addOption("-o", File(outDir, "media.%(ext)s").absolutePath)
+            }
+            YoutubeDL.getInstance().execute(req, processId, null)
+            return outDir.listFiles()?.firstOrNull {
+                it.isFile && it.length() > 1024 && it.extension.lowercase() in setOf("mp4", "mkv", "webm", "m4a")
+            }
         }
-        YoutubeDL.getInstance().execute(req, processId, null)
-        return outDir.listFiles()?.firstOrNull {
-            it.isFile && it.length() > 1024 && it.extension.lowercase() in setOf("mp4", "mkv", "webm", "m4a")
+
+        for (strategy in strategies) {
+            try {
+                val file = runOnce(strategy)
+                if (file != null) return file
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                lastError = e
+            }
         }
+        if (isYoutubeUrl(url) && tryForceUpdateYtDlpNightly()) {
+            try {
+                val file = runOnce(null)
+                if (file != null) return file
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        if (lastError != null) throw lastError
+        return null
     }
 
     private fun downloadAudioWithYtDlp(url: String, outDir: File, processId: String): File? {
-        val req = YoutubeDLRequest(url).apply {
-            addOption("--no-playlist")
-            addOption("--no-cache-dir")
-            addOption("--retries", "3")
-            addOption("--socket-timeout", "20")
-            addOption("--extractor-args", "youtube:player_client=tv,ios,android")
-            addOption("-f", "worstaudio[ext=m4a]/bestaudio[ext=m4a]/bestaudio")
-            addOption("--max-filesize", "120M")
-            addOption("-o", File(outDir, "audio.%(ext)s").absolutePath)
+        val strategies = if (isYoutubeUrl(url)) YT_CLIENT_STRATEGIES else listOf(null)
+        var lastError: Exception? = null
+
+        fun runOnce(clientArg: String?): File? {
+            val req = YoutubeDLRequest(url).apply {
+                addOption("--no-playlist")
+                addOption("--no-cache-dir")
+                addOption("--retries", "3")
+                addOption("--socket-timeout", "20")
+                if (!clientArg.isNullOrBlank()) {
+                    addOption("--extractor-args", clientArg)
+                }
+                addOption("-f", "worstaudio[ext=m4a]/bestaudio[ext=m4a]/bestaudio")
+                addOption("--max-filesize", "120M")
+                addOption("-o", File(outDir, "audio.%(ext)s").absolutePath)
+            }
+            YoutubeDL.getInstance().execute(req, processId, null)
+            return outDir.listFiles()?.firstOrNull {
+                it.isFile && it.name.startsWith("audio.") && it.length() > 1024 &&
+                    it.extension.lowercase() in setOf("m4a", "mp3", "webm", "opus", "ogg")
+            }
         }
-        YoutubeDL.getInstance().execute(req, processId, null)
-        return outDir.listFiles()?.firstOrNull {
-            it.isFile && it.name.startsWith("audio.") && it.length() > 1024 &&
-                it.extension.lowercase() in setOf("m4a", "mp3", "webm", "opus", "ogg")
+
+        for (strategy in strategies) {
+            try {
+                val file = runOnce(strategy)
+                if (file != null) return file
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                lastError = e
+            }
         }
+        if (isYoutubeUrl(url) && tryForceUpdateYtDlpNightly()) {
+            try {
+                val file = runOnce(null)
+                if (file != null) return file
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        if (lastError != null) throw lastError
+        return null
     }
 
     private fun buildTextAnalysisPrompt(
@@ -1959,20 +2058,30 @@ object EdgeHarvester {
         if (cancelled.get()) return Pair(result, "")
 
         // 1. Try direct progressive MP4 stream URL via yt-dlp -g + MediaMetadataRetriever (no full download)
-        val streamUrl = try {
-            val req = YoutubeDLRequest(sourceUrl).apply {
-                addOption("--no-playlist")
-                addOption("--no-cache-dir")
-                addOption("--retries", "2")
-                addOption("--socket-timeout", "15")
-                addOption("--extractor-args", "youtube:player_client=android,ios,tv")
-                addOption("-f", "18/best[ext=mp4][height<=360]/best[ext=mp4][height<=480]/best[height<=480]/best")
-                addOption("-g")
+        var streamUrl = ""
+        for (strategy in YT_CLIENT_STRATEGIES) {
+            if (cancelled.get()) break
+            val candidate = try {
+                val req = YoutubeDLRequest(sourceUrl).apply {
+                    addOption("--no-playlist")
+                    addOption("--no-cache-dir")
+                    addOption("--retries", "2")
+                    addOption("--socket-timeout", "15")
+                    if (!strategy.isNullOrBlank()) {
+                        addOption("--extractor-args", strategy)
+                    }
+                    addOption("-f", "18/best[ext=mp4][height<=360]/best[ext=mp4][height<=480]/best[height<=480]/best")
+                    addOption("-g")
+                }
+                val out = YoutubeDL.getInstance().execute(req, processId, null)
+                out.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") } ?: ""
+            } catch (_: Exception) {
+                ""
             }
-            val out = YoutubeDL.getInstance().execute(req, processId, null)
-            out.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") } ?: ""
-        } catch (_: Exception) {
-            ""
+            if (candidate.isNotBlank()) {
+                streamUrl = candidate
+                break
+            }
         }
 
         if (streamUrl.isNotBlank() && !cancelled.get()) {
